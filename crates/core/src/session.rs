@@ -1,9 +1,12 @@
 use crate::error::{CoreError, Result};
 use crate::export::SubtitleExportFormat;
 use crate::lifecycle::Lifecycle;
-use crate::output::{OutputPaths, OutputRunner, OutputSignal, PlaybackControl};
+use crate::output::{OutputPaths, OutputRunner, OutputSignal, PlaybackControl, SpeechSegment};
 use crate::playback::PlaybackFacts;
-use crate::run::{AudioRejection, CaptureRun, RunContext, TranslationRejection};
+use crate::run::{
+    AudioRejection, CaptureRun, DirectionIntent, RunContext, RunError, RunHooks, RunResources,
+    TranslationRejection,
+};
 use crate::source::RunningSource;
 use crate::source::{SourceEvent, SourceStartOptions, start_source};
 use crate::store::{SessionMetadata, Store, StoredSession};
@@ -246,7 +249,8 @@ pub struct Session {
     run: CaptureRun,
     metrics: Mutex<SessionMetrics>,
     playback: PlaybackFacts,
-    pending_speech: Mutex<VecDeque<TranslationEvent>>,
+    audio_chunker: Mutex<AudioChunker>,
+    pending_speech: Mutex<VecDeque<SpeechSegment>>,
     last_error: Mutex<Option<String>>,
     runtime: Mutex<Option<Runtime>>,
     lifecycle: Lifecycle,
@@ -308,6 +312,7 @@ impl Session {
                 ..SessionMetrics::default()
             }),
             playback,
+            audio_chunker: Mutex::new(AudioChunker::default()),
             pending_speech: Mutex::new(VecDeque::new()),
             last_error: Mutex::new(None),
             runtime: Mutex::new(None),
@@ -498,28 +503,12 @@ impl Session {
             Some("attaching resident translator".into()),
         )
         .await;
-        let config = self.config.read().await.clone();
-        let direction = match config.translator {
-            TranslatorConfig::HySimulmt { direction, .. } => Some(direction),
-            TranslatorConfig::Mock => None,
-        };
-        let epoch = self.run.current_epoch();
-        let source_generation = self.run.reserve_generation().await;
         let (sender, receiver) = mpsc::channel(256);
         let attached = operation
             .run_with_timeout(
                 LIFECYCLE_IO_TIMEOUT,
                 "attaching the resident translator",
-                async {
-                    translator
-                        .reattach(self.id, epoch, source_generation, sender)
-                        .await?;
-                    if let Some(direction) = direction {
-                        let generation = self.run.reserve_generation().await;
-                        translator.set_direction(&direction, generation).await?;
-                    }
-                    Ok::<(), CoreError>(())
-                },
+                self.run.adopt(&mut *translator, sender),
             )
             .await;
         if let Err(error) = attached {
@@ -650,8 +639,7 @@ impl Session {
         .await;
         let config = self.config.read().await.clone();
         self.pending_speech.lock().await.clear();
-        let run_context = self.run.begin().await;
-        let epoch = run_context.epoch;
+        *self.audio_chunker.lock().await = AudioChunker::default();
         let (translator_sender, translator_receiver) = mpsc::channel(256);
         let old_translator_task = self
             .runtime
@@ -669,7 +657,11 @@ impl Session {
         let runtime = runtime_guard
             .as_mut()
             .ok_or_else(|| CoreError::InvalidState("runtime missing".into()))?;
-        let reattached = {
+        let direction = match &config.translator {
+            TranslatorConfig::HySimulmt { direction, .. } => Some(direction.as_str()),
+            TranslatorConfig::Mock => None,
+        };
+        let started = {
             let translator = runtime
                 .translator
                 .as_mut()
@@ -678,22 +670,22 @@ impl Session {
                 .run_with_timeout(
                     LIFECYCLE_IO_TIMEOUT,
                     "resetting the translator for a new run",
-                    translator.reattach(
-                        self.id,
-                        epoch,
-                        run_context.source_generation,
-                        translator_sender,
-                    ),
+                    self.run
+                        .start(direction, &mut **translator, translator_sender),
                 )
                 .await
         };
-        if let Err(error) = reattached {
-            drop(runtime_guard);
-            if !operation.is_cancelled() {
-                self.fault("model_reset", error.to_string(), true).await;
+        let run_context = match started {
+            Ok(context) => context,
+            Err(error) => {
+                drop(runtime_guard);
+                if !operation.is_cancelled() {
+                    self.fault("model_reset", error.to_string(), true).await;
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
+        };
+        let epoch = run_context.epoch;
         let output = match operation
             .run_with_timeout(
                 LIFECYCLE_IO_TIMEOUT,
@@ -1111,17 +1103,25 @@ impl Session {
         operation: &crate::lifecycle::Operation<'_>,
     ) -> Result<()> {
         loop {
-            let Some(event) = self.pending_speech.lock().await.pop_front() else {
+            let Some(speech) = self.pending_speech.lock().await.pop_front() else {
                 return Ok(());
             };
+            let origin = speech.origin;
             let cancellation = operation.token();
             let mut runtime = self.runtime.lock().await;
+            let _commit = match self.run.commit(origin).await {
+                Ok(commit) => commit,
+                Err(_) => {
+                    drop(runtime);
+                    continue;
+                }
+            };
             let result = if let Some(output) = runtime.as_mut().and_then(|r| r.output.as_mut()) {
                 tokio::select! {
                     _ = cancellation.cancelled() => {
                         Err(CoreError::InvalidState("speech recovery was cancelled".into()))
                     }
-                    result = output.submit(event.clone()) => result,
+                    result = output.submit(speech.clone()) => result,
                 }
             } else {
                 Err(CoreError::InvalidState(
@@ -1130,7 +1130,7 @@ impl Session {
             };
             drop(runtime);
             if let Err(error) = result {
-                self.pending_speech.lock().await.push_front(event);
+                self.pending_speech.lock().await.push_front(speech);
                 if !operation.is_cancelled() {
                     self.fault("tts_recovery", error.to_string(), true).await;
                 }
@@ -1453,7 +1453,7 @@ impl Session {
         }
     }
 
-    pub async fn set_direction(&self, direction: String) -> Result<()> {
+    pub async fn set_direction(self: &Arc<Self>, direction: String) -> Result<()> {
         let operation = self.lifecycle.begin().await;
         let state = *self.state.lock().await;
         if matches!(state, SessionState::Stopping | SessionState::Preparing) {
@@ -1466,67 +1466,59 @@ impl Session {
                 "unsupported translation direction".into(),
             ));
         }
-        let voice = if direction == "en-zh" {
-            "Tingting"
-        } else {
-            "Ava (Enhanced)"
-        };
-        let changes_model_context = {
-            let config = self.config.read().await;
-            matches!(
-                &config.translator,
-                TranslatorConfig::HySimulmt { direction: current, .. }
-                    if current != &direction
-            )
-        };
-        {
-            let mut config = self.config.write().await;
-            match &mut config.translator {
-                TranslatorConfig::HySimulmt {
-                    direction: current, ..
-                } => *current = direction.clone(),
-                TranslatorConfig::Mock => {}
-            }
-            match &mut config.output {
-                OutputConfig::MacosSystem { voice: current, .. } => {
-                    *current = Some(voice.to_string())
-                }
-                OutputConfig::Mock => {}
-            }
-        }
-        operation
+        let result = operation
             .run_with_timeout(
                 LIFECYCLE_IO_TIMEOUT,
                 "changing translation direction",
                 async {
                     let mut runtime = self.runtime.lock().await;
-                    if let Some(runtime) = runtime.as_mut() {
-                        if let Some(output) = runtime.output.as_mut() {
-                            output.flush().await?;
-                            output.set_voice(voice.to_string()).await?;
-                        }
-                        if let Some(translator) = runtime.translator.as_mut() {
-                            let generation = if changes_model_context {
-                                if state == SessionState::Running {
-                                    self.flush_subtitle().await;
-                                    self.run
-                                        .reset_source(self.run.current_epoch())
-                                        .await?
-                                        .source_generation
-                                } else {
-                                    self.run.reserve_generation().await
-                                }
-                            } else {
-                                self.run.reserve_generation().await
-                            };
-                            translator.set_direction(&direction, generation).await?;
-                        }
-                    }
-                    Ok(())
+                    let (translator, output) = match runtime.as_mut() {
+                        Some(runtime) => (
+                            runtime
+                                .translator
+                                .as_mut()
+                                .map(|translator| &mut **translator as &mut dyn RunningTranslator),
+                            runtime
+                                .output
+                                .as_mut()
+                                .map(|output| &mut **output as &mut dyn PlaybackControl),
+                        ),
+                        None => (None, None),
+                    };
+                    let mut resources = RunResources {
+                        translator,
+                        output,
+                        hooks: self.as_ref(),
+                    };
+                    Ok::<_, CoreError>(
+                        self.run
+                            .set_direction(
+                                state == SessionState::Running,
+                                &direction,
+                                &mut resources,
+                            )
+                            .await,
+                    )
                 },
             )
-            .await?;
-        self.persist().await?;
+            .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(RunError::Rejected(error))) => return Err(error),
+            Ok(Err(RunError::Fatal(error))) => {
+                self.fault("direction_transition", error.to_string(), true)
+                    .await;
+                return Err(error);
+            }
+            Err(error) => {
+                self.run.invalidate().await;
+                if !operation.is_cancelled() {
+                    self.fault("direction_transition", error.to_string(), true)
+                        .await;
+                }
+                return Err(error);
+            }
+        }
         self.emit(SessionEventKind::State {
             state,
             message: Some("translation direction and language context updated".into()),
@@ -1591,6 +1583,66 @@ impl Session {
     }
 }
 
+#[async_trait::async_trait]
+impl RunHooks for Session {
+    async fn persist_direction(&self, direction: &str) -> Result<DirectionIntent> {
+        let mut candidate = self.config.read().await.clone();
+        let changes_model_context = match &mut candidate.translator {
+            TranslatorConfig::HySimulmt {
+                direction: current, ..
+            } => {
+                let changed = current != direction;
+                *current = direction.to_string();
+                changed
+            }
+            TranslatorConfig::Mock => false,
+        };
+        let voice = if direction == "en-zh" {
+            "Tingting"
+        } else {
+            "Ava (Enhanced)"
+        };
+        match &mut candidate.output {
+            OutputConfig::MacosSystem { voice: current, .. } => {
+                *current = Some(voice.to_string());
+            }
+            OutputConfig::Mock => {}
+        }
+        let audio_duration_us = self.metrics.lock().await.captured_duration_us;
+        self.metadata.lock().await.audio_duration_us = audio_duration_us;
+        let stored = StoredSession {
+            id: self.id,
+            config: candidate.clone(),
+            metadata: self.metadata.lock().await.clone(),
+        };
+        self.store.save_session(stored).await?;
+        *self.config.write().await = candidate;
+        Ok(DirectionIntent {
+            changes_model_context,
+            voice: match &self.config.read().await.output {
+                OutputConfig::MacosSystem { .. } => Some(voice.to_string()),
+                OutputConfig::Mock => None,
+            },
+        })
+    }
+
+    async fn flush_sealed_subtitle(&self) -> Result<()> {
+        self.flush_subtitle().await;
+        Ok(())
+    }
+
+    async fn reset_sealed_chunker(&self) -> Result<()> {
+        *self.audio_chunker.lock().await = AudioChunker::default();
+        Ok(())
+    }
+
+    async fn clear_sealed_playback(&self) -> Result<()> {
+        self.pending_speech.lock().await.clear();
+        self.playback.clear().await;
+        Ok(())
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1623,8 +1675,8 @@ async fn forward_translator(
                 }
             }
             TranslatorSignal::Translation(event) => {
-                let event = match session.run.accept_translation(event).await {
-                    Ok(event) => event,
+                let admission = match session.run.accept_translation(event).await {
+                    Ok(admission) => admission,
                     Err(TranslationRejection::Stale) => continue,
                     Err(TranslationRejection::Contract(error)) => {
                         session
@@ -1632,6 +1684,11 @@ async fn forward_translator(
                             .await;
                         continue;
                     }
+                };
+                let event = admission.event;
+                let commit = match session.run.commit(admission.context).await {
+                    Ok(commit) => commit,
+                    Err(_) => continue,
                 };
                 session.metrics.lock().await.translations += 1;
                 session
@@ -1642,12 +1699,20 @@ async fn forward_translator(
                     let cue = session.subtitles.lock().await.push(&event);
                     session.record_subtitle_locked(cue).await;
                 }
+                drop(commit);
                 if event.speakable && *session.state.lock().await == SessionState::Running {
                     let mut runtime = session.runtime.lock().await;
+                    let _speech_commit = match session.run.commit(admission.context).await {
+                        Ok(commit) => commit,
+                        Err(_) => continue,
+                    };
                     if let Some(output) = runtime.as_mut().and_then(|r| r.output.as_mut()) {
                         let submitted = tokio::select! {
                             _ = cancellation.cancelled() => return,
-                            result = output.submit(event) => result,
+                            result = output.submit(SpeechSegment {
+                                event,
+                                origin: admission.context,
+                            }) => result,
                         };
                         if let Err(error) = submitted {
                             session
@@ -1670,7 +1735,10 @@ async fn forward_translator(
                                 })
                                 .await;
                         } else {
-                            pending.push_back(event);
+                            pending.push_back(SpeechSegment {
+                                event,
+                                origin: admission.context,
+                            });
                         }
                     }
                 }
@@ -1716,7 +1784,6 @@ async fn forward_translator(
                 {
                     continue;
                 }
-                session.flush_subtitle().await;
                 let snapshot = {
                     let mut metrics = session.metrics.lock().await;
                     metrics.source_resets += 1;
@@ -1756,8 +1823,15 @@ async fn forward_output(
             continue;
         }
         match signal {
-            OutputSignal::Playback(event) => {
+            OutputSignal::Playback { event, origin } => {
                 if event.token != 0 {
+                    let _commit = match origin {
+                        Some(origin) => match session.run.commit(origin).await {
+                            Ok(commit) => Some(commit),
+                            Err(_) => continue,
+                        },
+                        None => None,
+                    };
                     let publication = session.event_publication.lock().await;
                     let mut metrics = session.metrics.lock().await;
                     match session.playback.apply(event, &mut metrics).await {
@@ -1824,7 +1898,6 @@ async fn forward_source(
     queue_policy: QueuePolicy,
     cancellation: CancellationToken,
 ) {
-    let mut chunker = AudioChunker::default();
     loop {
         let source_event = tokio::select! {
             _ = cancellation.cancelled() => break,
@@ -1845,8 +1918,8 @@ async fn forward_source(
                         .await;
                     break;
                 }
-                let captured_duration_us = match session.run.accept_audio(&frame).await {
-                    Ok(duration) => duration,
+                let admission = match session.run.accept_audio(&frame).await {
+                    Ok(admission) => admission,
                     Err(AudioRejection::Stale) => continue,
                     Err(AudioRejection::Contract(error)) => {
                         session
@@ -1858,12 +1931,21 @@ async fn forward_source(
                 {
                     let mut metrics = session.metrics.lock().await;
                     metrics.captured_frames += 1;
-                    metrics.captured_duration_us = captured_duration_us;
+                    metrics.captured_duration_us = admission.captured_duration_us;
                 }
                 if frame.discontinuity {
                     session.flush_subtitle().await;
                 }
-                let blocks = match chunker.push(&frame) {
+                let chunk_commit = match session.run.commit(admission.context).await {
+                    Ok(commit) => commit,
+                    Err(_) => continue,
+                };
+                let blocks = {
+                    let mut chunker = session.audio_chunker.lock().await;
+                    chunker.push(&frame)
+                };
+                drop(chunk_commit);
+                let blocks = match blocks {
                     Ok(blocks) => blocks,
                     Err(error) => {
                         session
@@ -1873,8 +1955,14 @@ async fn forward_source(
                     }
                 };
                 for block in blocks {
-                    if let Err(error) =
-                        forward_model_block(&session, block, &queue_policy, &cancellation).await
+                    if let Err(error) = forward_model_block(
+                        &session,
+                        block,
+                        admission.context,
+                        &queue_policy,
+                        &cancellation,
+                    )
+                    .await
                     {
                         if cancellation.is_cancelled() {
                             return;
@@ -1902,9 +1990,19 @@ async fn forward_source(
                         message: "audio source ended; draining translation and playback".into(),
                     })
                     .await;
-                if let Some(block) = chunker.finish()
+                let Some(context) = session.run.current_context().await else {
+                    break;
+                };
+                let drain_commit = match session.run.commit(context).await {
+                    Ok(commit) => commit,
+                    Err(_) => break,
+                };
+                let block = session.audio_chunker.lock().await.finish();
+                drop(drain_commit);
+                if let Some(block) = block
                     && let Err(error) =
-                        forward_model_block(&session, block, &queue_policy, &cancellation).await
+                        forward_model_block(&session, block, context, &queue_policy, &cancellation)
+                            .await
                 {
                     if !cancellation.is_cancelled() {
                         session
@@ -1987,6 +2085,7 @@ async fn forward_source(
 async fn forward_model_block(
     session: &Arc<Session>,
     block: AudioFrame,
+    context: RunContext,
     queue_policy: &QueuePolicy,
     cancellation: &CancellationToken,
 ) -> Result<()> {
@@ -2053,6 +2152,10 @@ async fn forward_model_block(
         }
         guard = session.runtime.lock() => guard,
     };
+    let _commit = match session.run.commit(context).await {
+        Ok(commit) => commit,
+        Err(_) => return Ok(()),
+    };
     let result = tokio::select! {
         _ = cancellation.cancelled() => {
             return Err(CoreError::InvalidState("model write was cancelled".into()));
@@ -2081,43 +2184,44 @@ async fn reset_stale_backlog(
     flush_speech: bool,
     cancellation: &CancellationToken,
 ) -> Result<()> {
-    let run_context = session
+    let expected = session
         .run
-        .reset_source(session.run.current_epoch())
-        .await?;
-    session.flush_subtitle().await;
-    let mut runtime = tokio::select! {
-        _ = cancellation.cancelled() => {
-            return Err(CoreError::InvalidState("stale backlog reset was cancelled".into()));
-        }
-        guard = session.runtime.lock() => guard,
-    };
-    let result = tokio::select! {
-        _ = cancellation.cancelled() => {
-            return Err(CoreError::InvalidState("stale backlog reset was cancelled".into()));
-        }
-        result = async {
-            let runtime = runtime
-                .as_mut()
-                .ok_or_else(|| CoreError::InvalidState("runtime missing".into()))?;
-            let translator = runtime
-                .translator
-                .as_mut()
-                .ok_or_else(|| CoreError::InvalidState("translator missing".into()))?;
-            translator.reset_source(run_context.source_generation).await?;
-            if flush_speech
-                && let Some(output) = runtime.output.as_mut()
-            {
-                output.flush().await?;
-            }
-            Ok::<(), CoreError>(())
-        } => result,
+        .current_context()
+        .await
+        .ok_or_else(|| CoreError::InvalidState("capture run missing".into()))?;
+    if cancellation.is_cancelled() {
+        return Err(CoreError::InvalidState(
+            "stale backlog reset was cancelled".into(),
+        ));
+    }
+    let mut runtime = session.runtime.lock().await;
+    let result = {
+        let runtime_ref = runtime
+            .as_mut()
+            .ok_or_else(|| CoreError::InvalidState("runtime missing".into()))?;
+        let translator = runtime_ref
+            .translator
+            .as_mut()
+            .map(|translator| &mut **translator as &mut dyn RunningTranslator)
+            .ok_or_else(|| CoreError::InvalidState("translator missing".into()))?;
+        let output = runtime_ref
+            .output
+            .as_mut()
+            .map(|output| &mut **output as &mut dyn PlaybackControl);
+        let mut resources = RunResources {
+            translator: Some(translator),
+            output,
+            hooks: session.as_ref(),
+        };
+        session
+            .run
+            .reset_backlog(expected, flush_speech, &mut resources)
+            .await
     };
     drop(runtime);
-    result?;
-
-    if flush_speech {
-        session.playback.clear().await;
+    match result {
+        Ok(_) => {}
+        Err(RunError::Rejected(error) | RunError::Fatal(error)) => return Err(error),
     }
     {
         let mut metrics = session.metrics.lock().await;
@@ -2192,6 +2296,49 @@ async fn wait_for_playback_drain(
 mod tests {
     use super::*;
 
+    fn output_signal(event: PlaybackEvent) -> OutputSignal {
+        OutputSignal::Playback {
+            event,
+            origin: None,
+        }
+    }
+
+    struct DirectionTranslator {
+        fail: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl RunningTranslator for DirectionTranslator {
+        async fn push_audio(&mut self, _frame: AudioFrame) -> Result<()> {
+            Ok(())
+        }
+        async fn recover(&mut self) -> Result<()> {
+            Ok(())
+        }
+        async fn reset_source(&mut self, _source_generation: u64) -> Result<()> {
+            Ok(())
+        }
+        async fn reattach(
+            &mut self,
+            _session_id: Uuid,
+            _epoch: u64,
+            _source_generation: u64,
+            _sender: mpsc::Sender<TranslatorSignal>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        async fn set_direction(&mut self, _direction: &str, _source_generation: u64) -> Result<()> {
+            if self.fail {
+                Err(CoreError::Translator("injected direction failure".into()))
+            } else {
+                Ok(())
+            }
+        }
+        async fn stop(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
     async fn wait_for_state(session: &Session, expected: SessionState) {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             loop {
@@ -2258,7 +2405,7 @@ mod tests {
             cancellation.clone(),
         ));
         sender
-            .send(OutputSignal::Playback(PlaybackEvent {
+            .send(output_signal(PlaybackEvent {
                 event_type: PlaybackEventType::Queued,
                 segment_id: "segment-1".into(),
                 token: 1,
@@ -2945,6 +3092,7 @@ mod tests {
                 duration_us: MODEL_BLOCK_US,
                 discontinuity: false,
             },
+            context,
             &QueuePolicy::default(),
             &CancellationToken::new(),
         )
@@ -2982,7 +3130,7 @@ mod tests {
         wait_for_state(&session, SessionState::Ready).await;
         session.start().await.unwrap();
         let run_context = session.run.current_context().await.unwrap();
-        let captured_duration_us = session
+        let admission = session
             .run
             .accept_audio(&AudioFrame {
                 session_id: session.id,
@@ -3002,40 +3150,61 @@ mod tests {
         {
             let mut metrics = session.metrics.lock().await;
             metrics.sent_duration_us = 20_000_000;
-            metrics.captured_duration_us = captured_duration_us;
+            metrics.captured_duration_us = admission.captured_duration_us;
         }
         let policy = QueuePolicy {
             max_model_backlog_us: 10_000_000,
             overflow_behavior: OverflowBehavior::DropOldestAudio,
             ..QueuePolicy::default()
         };
+        let block = AudioFrame {
+            session_id: session.id,
+            epoch: run_context.epoch,
+            sequence: 0,
+            source_id: "test".into(),
+            format: AudioFormat {
+                frame_duration_us: MODEL_BLOCK_US,
+                ..AudioFormat::default()
+            },
+            payload: vec![0; 25_600],
+            source_pts_ns: None,
+            capture_mono_ns: 0,
+            ingress_mono_ns: 0,
+            duration_us: MODEL_BLOCK_US,
+            discontinuity: false,
+        };
+        let mut partial = block.clone();
+        partial.duration_us = 100_000;
+        partial.format.frame_duration_us = 100_000;
+        partial.payload = vec![0; 3_200];
+        session.audio_chunker.lock().await.push(&partial).unwrap();
+        assert_eq!(
+            session.audio_chunker.lock().await.buffered_duration_us(),
+            100_000
+        );
         let result = forward_model_block(
             &session,
-            AudioFrame {
-                session_id: session.id,
-                epoch: run_context.epoch,
-                sequence: 0,
-                source_id: "test".into(),
-                format: AudioFormat {
-                    frame_duration_us: MODEL_BLOCK_US,
-                    ..AudioFormat::default()
-                },
-                payload: vec![0; 25_600],
-                source_pts_ns: None,
-                capture_mono_ns: 0,
-                ingress_mono_ns: 0,
-                duration_us: MODEL_BLOCK_US,
-                discontinuity: false,
-            },
+            block.clone(),
+            admission.context,
             &policy,
             &CancellationToken::new(),
         )
         .await;
         result.unwrap();
+        assert_eq!(session.audio_chunker.lock().await.buffered_duration_us(), 0);
         let snapshot = session.snapshot().await;
         assert_eq!(snapshot.metrics.dropped_frames, 1);
         assert_eq!(snapshot.metrics.dropped_duration_us, 20_000_000);
-        assert_eq!(snapshot.metrics.sent_duration_us, 800_000);
+        assert_eq!(snapshot.metrics.sent_duration_us, 0);
+        let current = session.run.current_context().await.unwrap();
+        assert_ne!(
+            current.source_generation,
+            admission.context.source_generation
+        );
+        forward_model_block(&session, block, current, &policy, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(session.snapshot().await.metrics.sent_duration_us, 800_000);
         tokio::time::timeout(Duration::from_secs(1), async {
             while session.history().await.unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -3307,6 +3476,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direction_change_discards_buffered_audio_from_the_old_generation() {
+        let root = tempfile::tempdir().unwrap();
+        let session = Arc::new(Session::new(
+            PipelineConfig {
+                translator: TranslatorConfig::HySimulmt {
+                    direction: "en-zh".into(),
+                    context: None,
+                    n_predict: None,
+                },
+                ..PipelineConfig::default()
+            },
+            CoreOptions {
+                audio_host: "unused".into(),
+                runtime_dir: root.path().to_string_lossy().into_owned(),
+                instance_id: Uuid::nil(),
+                deployment: DeploymentConfig::default(),
+            },
+        ));
+        session.persist().await.unwrap();
+        *session.runtime.lock().await = Some(Runtime {
+            translator: Some(Box::new(DirectionTranslator { fail: false })),
+            output: None,
+            source: None,
+            translator_task: None,
+            output_task: None,
+            source_task: None,
+        });
+        let context = session.run.begin().await;
+        session.run.activate(context).await.unwrap();
+        *session.state.lock().await = SessionState::Running;
+        session
+            .audio_chunker
+            .lock()
+            .await
+            .push(&AudioFrame {
+                session_id: session.id,
+                epoch: context.epoch,
+                sequence: 0,
+                source_id: "test".into(),
+                format: AudioFormat::default(),
+                payload: vec![0; 3_200],
+                source_pts_ns: None,
+                capture_mono_ns: 0,
+                ingress_mono_ns: 0,
+                duration_us: 100_000,
+                discontinuity: false,
+            })
+            .unwrap();
+
+        session.set_direction("zh-en".into()).await.unwrap();
+        assert_eq!(session.audio_chunker.lock().await.buffered_duration_us(), 0);
+        assert_eq!(session.snapshot().await.state, SessionState::Running);
+        session.stop_model().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_direction_transition_faults_and_preserves_committed_config() {
+        let root = tempfile::tempdir().unwrap();
+        let options = CoreOptions {
+            audio_host: "unused".into(),
+            runtime_dir: root.path().to_string_lossy().into_owned(),
+            instance_id: Uuid::nil(),
+            deployment: DeploymentConfig::default(),
+        };
+        let session = Arc::new(Session::new(
+            PipelineConfig {
+                translator: TranslatorConfig::HySimulmt {
+                    direction: "en-zh".into(),
+                    context: None,
+                    n_predict: None,
+                },
+                ..PipelineConfig::default()
+            },
+            options.clone(),
+        ));
+        session.persist().await.unwrap();
+        *session.runtime.lock().await = Some(Runtime {
+            translator: Some(Box::new(DirectionTranslator { fail: true })),
+            output: None,
+            source: None,
+            translator_task: None,
+            output_task: None,
+            source_task: None,
+        });
+        let context = session.run.begin().await;
+        session.run.activate(context).await.unwrap();
+        *session.state.lock().await = SessionState::Running;
+
+        assert!(session.set_direction("zh-en".into()).await.is_err());
+        wait_for_state(&session, SessionState::Faulted).await;
+        assert_eq!(session.run.current_context().await, None);
+        assert!(matches!(
+            session.snapshot().await.config.translator,
+            TranslatorConfig::HySimulmt { ref direction, .. } if direction == "zh-en"
+        ));
+
+        let restored = SessionManager::load(options).await.unwrap();
+        let restored = restored.get(session.id).await.unwrap();
+        assert!(matches!(
+            restored.snapshot().await.config.translator,
+            TranslatorConfig::HySimulmt { ref direction, .. } if direction == "zh-en"
+        ));
+    }
+
+    #[tokio::test]
     async fn stale_playback_is_not_broadcast_and_stop_settles_pending_speech() {
         let root = tempfile::tempdir().unwrap();
         let session = Arc::new(Session::new(
@@ -3338,10 +3612,7 @@ mod tests {
         };
         for token in 1..=70 {
             sender
-                .send(OutputSignal::Playback(playback(
-                    token,
-                    PlaybackEventType::Finished,
-                )))
+                .send(output_signal(playback(token, PlaybackEventType::Finished)))
                 .await
                 .unwrap();
         }
@@ -3354,17 +3625,11 @@ mod tests {
         .unwrap();
         while events.try_recv().is_ok() {}
         sender
-            .send(OutputSignal::Playback(playback(
-                1,
-                PlaybackEventType::Started,
-            )))
+            .send(output_signal(playback(1, PlaybackEventType::Started)))
             .await
             .unwrap();
         sender
-            .send(OutputSignal::Playback(playback(
-                1,
-                PlaybackEventType::Queued,
-            )))
+            .send(output_signal(playback(1, PlaybackEventType::Queued)))
             .await
             .unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -3374,10 +3639,7 @@ mod tests {
         }
 
         sender
-            .send(OutputSignal::Playback(playback(
-                71,
-                PlaybackEventType::Queued,
-            )))
+            .send(output_signal(playback(71, PlaybackEventType::Queued)))
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(1), async {

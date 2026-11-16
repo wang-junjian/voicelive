@@ -12,7 +12,8 @@ mod translator;
 
 pub use error::{CoreError, Result};
 pub use export::SubtitleExportFormat;
-pub use output::{OutputRunner, PlaybackControl};
+pub use output::{OutputRunner, PlaybackControl, SpeechSegment};
+pub use run::RunContext;
 pub use session::{CoreOptions, DeploymentConfig, Session, SessionManager};
 pub use source::list_macos_sources;
 pub use time::monotonic_ns;

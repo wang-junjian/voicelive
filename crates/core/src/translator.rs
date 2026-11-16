@@ -266,6 +266,21 @@ impl HyTranslator {
             .unwrap_or_else(|error| error.into_inner())
             .push_back(frame);
     }
+
+    fn clear_source_context(&self, source_generation: u64) {
+        self.source_generation
+            .store(source_generation, Ordering::Release);
+        self.pending_audio
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.handoff
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clear();
+        self.timeline_us.store(0, Ordering::Release);
+        self.rotate_requested.store(false, Ordering::Release);
+    }
 }
 
 #[async_trait]
@@ -308,18 +323,7 @@ impl RunningTranslator for HyTranslator {
     }
 
     async fn reset_source(&mut self, source_generation: u64) -> Result<()> {
-        self.source_generation
-            .store(source_generation, Ordering::Release);
-        self.pending_audio
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        self.handoff
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        self.timeline_us.store(0, Ordering::Release);
-        self.rotate_requested.store(false, Ordering::Release);
+        self.clear_source_context(source_generation);
         let result = async {
             write_stream_frame(
                 &mut self.process.stdin,
@@ -369,16 +373,7 @@ impl RunningTranslator for HyTranslator {
             return Ok(());
         }
         self.config.direction = direction.to_string();
-        self.source_generation
-            .store(source_generation, Ordering::Release);
-        self.pending_audio
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
-        self.handoff
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clear();
+        self.clear_source_context(source_generation);
         self.restart("translation direction changed").await
     }
 
@@ -1073,6 +1068,28 @@ while True:
         assert_eq!(second.source_start_ns, Some(0));
         translator.stop().await.unwrap();
         wait_for_invocations(&invocations, 1).await;
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn direction_change_restarts_at_zero_on_the_local_source_timeline() {
+        let (root, config, invocations) = fake_model().await;
+        let (sender, mut receiver) = mpsc::channel(64);
+        let mut translator = start_hy(config, Uuid::nil(), 1, sender).await.unwrap();
+        translator.push_audio(audio(0)).await.unwrap();
+        let first = next_translation(&mut receiver).await;
+        assert_eq!(first.source_start_ns, Some(0));
+        assert_eq!(first.source_end_ns, Some(100_000_000));
+
+        translator.set_direction("zh-en", 1).await.unwrap();
+        wait_for_invocations(&invocations, 2).await;
+        translator.push_audio(audio(1)).await.unwrap();
+        let second = next_translation(&mut receiver).await;
+        assert_eq!(second.source_generation, 1);
+        assert_eq!(second.source_start_ns, Some(0));
+        assert_eq!(second.source_end_ns, Some(100_000_000));
+
+        translator.stop().await.unwrap();
         tokio::fs::remove_dir_all(root).await.unwrap();
     }
 

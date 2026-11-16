@@ -1,5 +1,6 @@
 use crate::error::{CoreError, Result};
 use crate::playback::speech_path;
+use crate::run::RunContext;
 use crate::time::monotonic_ns;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,10 @@ use uuid::Uuid;
 
 #[derive(Debug)]
 pub enum OutputSignal {
-    Playback(PlaybackEvent),
+    Playback {
+        event: PlaybackEvent,
+        origin: Option<RunContext>,
+    },
     QueueDepth(u32),
     Warning(String),
     Error(String),
@@ -27,7 +31,7 @@ pub enum OutputSignal {
 #[async_trait]
 pub trait PlaybackControl: Send {
     fn playback_pid(&self) -> Option<u32>;
-    async fn submit(&mut self, event: TranslationEvent) -> Result<()>;
+    async fn submit(&mut self, speech: SpeechSegment) -> Result<()>;
     async fn set_latency_mode(&mut self, mode: LatencyMode) -> Result<()>;
     async fn set_voice(&mut self, voice: String) -> Result<()>;
     async fn finish(&mut self) -> Result<()>;
@@ -98,7 +102,8 @@ impl PlaybackControl for MockOutput {
         None
     }
 
-    async fn submit(&mut self, event: TranslationEvent) -> Result<()> {
+    async fn submit(&mut self, speech: SpeechSegment) -> Result<()> {
+        let SpeechSegment { event, origin } = speech;
         self.next_token += 1;
         let token = self.next_token;
         for event_type in [
@@ -108,14 +113,17 @@ impl PlaybackControl for MockOutput {
         ] {
             let _ = self
                 .sender
-                .send(OutputSignal::Playback(PlaybackEvent {
-                    event_type,
-                    segment_id: event.segment_id.clone(),
-                    token,
-                    queue_duration_us: 0,
-                    actual_start_mono_ns: Some(monotonic_ns()),
-                    source_end_ns: event.source_end_ns,
-                }))
+                .send(OutputSignal::Playback {
+                    event: PlaybackEvent {
+                        event_type,
+                        segment_id: event.segment_id.clone(),
+                        token,
+                        queue_duration_us: 0,
+                        actual_start_mono_ns: Some(monotonic_ns()),
+                        source_end_ns: event.source_end_ns,
+                    },
+                    origin: Some(origin),
+                })
                 .await;
         }
         Ok(())
@@ -144,15 +152,15 @@ impl PlaybackControl for MockOutput {
 }
 
 enum OutputRequest {
-    Speak(TranslationEvent),
+    Speak(SpeechSegment),
     SetMode(LatencyMode),
     SetVoice(String),
     Finish(tokio::sync::oneshot::Sender<Result<()>>),
-    Flush,
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 struct SpeechAssembler {
-    pending: Option<TranslationEvent>,
+    pending: Option<SpeechSegment>,
     emitted: u64,
     mode: LatencyMode,
 }
@@ -168,19 +176,21 @@ impl Default for SpeechAssembler {
 }
 
 impl SpeechAssembler {
-    fn push(&mut self, event: TranslationEvent) -> Option<TranslationEvent> {
+    fn push(&mut self, speech: SpeechSegment) -> Option<SpeechSegment> {
         if let Some(pending) = self.pending.as_mut() {
-            append_delta(&mut pending.source_text, &event.source_text);
-            append_delta(&mut pending.translated_text, &event.translated_text);
-            pending.segment_id = event.segment_id;
-            pending.source_end_ns = event.source_end_ns.or(pending.source_end_ns);
-            pending.generation_started_ns = event.generation_started_ns;
-            pending.generation_finished_ns = event.generation_finished_ns;
-            pending.generation_duration_us = event.generation_duration_us;
+            let SpeechSegment { event, origin } = speech;
+            append_delta(&mut pending.event.source_text, &event.source_text);
+            append_delta(&mut pending.event.translated_text, &event.translated_text);
+            pending.event.segment_id = event.segment_id;
+            pending.event.source_end_ns = event.source_end_ns.or(pending.event.source_end_ns);
+            pending.event.generation_started_ns = event.generation_started_ns;
+            pending.event.generation_finished_ns = event.generation_finished_ns;
+            pending.event.generation_duration_us = event.generation_duration_us;
+            pending.origin = origin;
         } else {
-            self.pending = Some(event);
+            self.pending = Some(speech);
         }
-        let pending = self.pending.as_ref().expect("speech pending");
+        let pending = &self.pending.as_ref().expect("speech pending").event;
 
         let duration_us = pending
             .source_start_ns
@@ -214,7 +224,7 @@ impl SpeechAssembler {
         None
     }
 
-    fn finish(&mut self) -> Option<TranslationEvent> {
+    fn finish(&mut self) -> Option<SpeechSegment> {
         self.pending.take()
     }
 
@@ -256,6 +266,12 @@ fn latency_mode_name(mode: LatencyMode) -> &'static str {
         LatencyMode::Balanced => "balanced",
         LatencyMode::Complete => "complete",
     }
+}
+
+#[derive(Clone)]
+pub struct SpeechSegment {
+    pub event: TranslationEvent,
+    pub origin: RunContext,
 }
 
 struct MacOutput {
@@ -350,7 +366,7 @@ impl MacOutput {
             .take()
             .ok_or_else(|| CoreError::Output("missing player stderr".into()))?;
         let writer = Arc::new(Mutex::new(stdin));
-        let segments = Arc::new(Mutex::new(HashMap::<u64, TranslationEvent>::new()));
+        let segments = Arc::new(Mutex::new(HashMap::<u64, SpeechSegment>::new()));
         let reader_segments = Arc::clone(&segments);
         let reader_sender = sender.clone();
         let reader = tokio::spawn(async move {
@@ -363,7 +379,7 @@ impl MacOutput {
                 let translation = reader_segments.lock().await.get(&token).cloned();
                 let segment_id = translation
                     .as_ref()
-                    .map(|item| item.segment_id.clone())
+                    .map(|item| item.event.segment_id.clone())
                     .unwrap_or_else(|| "prime".into());
                 let kind = match event.kind.as_str() {
                     "started" => Some(PlaybackEventType::Started),
@@ -376,17 +392,22 @@ impl MacOutput {
                     let queue_duration_us = translation
                         .as_ref()
                         .filter(|_| event_type == PlaybackEventType::Started)
-                        .map(|item| (now - item.generation_finished_ns).max(0) as u64)
+                        .map(|item| (now - item.event.generation_finished_ns).max(0) as u64)
                         .unwrap_or(0);
                     let _ = reader_sender
-                        .send(OutputSignal::Playback(PlaybackEvent {
-                            event_type,
-                            segment_id,
-                            token,
-                            queue_duration_us,
-                            actual_start_mono_ns: Some(now),
-                            source_end_ns: translation.as_ref().and_then(|item| item.source_end_ns),
-                        }))
+                        .send(OutputSignal::Playback {
+                            event: PlaybackEvent {
+                                event_type,
+                                segment_id,
+                                token,
+                                queue_duration_us,
+                                actual_start_mono_ns: Some(now),
+                                source_end_ns: translation
+                                    .as_ref()
+                                    .and_then(|item| item.event.source_end_ns),
+                            },
+                            origin: translation.as_ref().map(|item| item.origin),
+                        })
                         .await;
                     if event.kind == "done" || event.kind == "cancelled" {
                         reader_segments.lock().await.remove(&token);
@@ -398,16 +419,19 @@ impl MacOutput {
                 } else if event.kind == "error" {
                     if token != 0 {
                         let _ = reader_sender
-                            .send(OutputSignal::Playback(PlaybackEvent {
-                                event_type: PlaybackEventType::Failed,
-                                segment_id,
-                                token,
-                                queue_duration_us: 0,
-                                actual_start_mono_ns: None,
-                                source_end_ns: translation
-                                    .as_ref()
-                                    .and_then(|item| item.source_end_ns),
-                            }))
+                            .send(OutputSignal::Playback {
+                                event: PlaybackEvent {
+                                    event_type: PlaybackEventType::Failed,
+                                    segment_id,
+                                    token,
+                                    queue_duration_us: 0,
+                                    actual_start_mono_ns: None,
+                                    source_end_ns: translation
+                                        .as_ref()
+                                        .and_then(|item| item.event.source_end_ns),
+                                },
+                                origin: translation.as_ref().map(|item| item.origin),
+                            })
                             .await;
                         reader_segments.lock().await.remove(&token);
                     }
@@ -442,12 +466,13 @@ impl MacOutput {
                 let mut finish_ack = None;
                 let mut command_result = Ok(());
                 let event = match request {
-                    OutputRequest::Speak(event)
-                        if event.epoch == epoch
-                            && event.speakable
-                            && !event.translated_text.trim().is_empty() =>
+                    OutputRequest::Speak(speech)
+                        if speech.event.epoch == epoch
+                            && speech.event.epoch == speech.origin.epoch
+                            && speech.event.speakable
+                            && !speech.event.translated_text.trim().is_empty() =>
                     {
-                        assembler.push(event)
+                        assembler.push(speech)
                     }
                     OutputRequest::Speak(_) => None,
                     OutputRequest::SetMode(mode) => {
@@ -462,19 +487,27 @@ impl MacOutput {
                         finish_ack = Some(ack);
                         assembler.finish()
                     }
-                    OutputRequest::Flush => {
+                    OutputRequest::Flush(ack) => {
                         assembler.clear();
+                        let _ = ack.send(());
                         None
                     }
                 };
-                if let Some(event) = event {
+                if let Some(speech) = event {
+                    let SpeechSegment { event, origin } = speech;
                     let token = next_token;
                     next_token += 1;
                     let source_duration_ms = event
                         .source_start_ns
                         .zip(event.source_end_ns)
                         .map(|(start, end)| ((end - start).max(0) / 1_000_000) as u64);
-                    segments.lock().await.insert(token, event.clone());
+                    segments.lock().await.insert(
+                        token,
+                        SpeechSegment {
+                            event: event.clone(),
+                            origin,
+                        },
+                    );
                     let path = speech_path(&worker_cache, session_id, token);
                     let command = PlayerCommand {
                         cmd: "speak",
@@ -493,14 +526,17 @@ impl MacOutput {
                             match guard.write_all(line.as_bytes()).await {
                                 Ok(()) => {
                                     let _ = worker_sender
-                                        .send(OutputSignal::Playback(PlaybackEvent {
-                                            event_type: PlaybackEventType::Queued,
-                                            segment_id: event.segment_id.clone(),
-                                            token,
-                                            queue_duration_us: 0,
-                                            actual_start_mono_ns: None,
-                                            source_end_ns: event.source_end_ns,
-                                        }))
+                                        .send(OutputSignal::Playback {
+                                            event: PlaybackEvent {
+                                                event_type: PlaybackEventType::Queued,
+                                                segment_id: event.segment_id.clone(),
+                                                token,
+                                                queue_duration_us: 0,
+                                                actual_start_mono_ns: None,
+                                                source_end_ns: event.source_end_ns,
+                                            },
+                                            origin: Some(origin),
+                                        })
                                         .await;
                                 }
                                 Err(error) => {
@@ -609,9 +645,9 @@ impl PlaybackControl for MacOutput {
         Some(self.pid)
     }
 
-    async fn submit(&mut self, event: TranslationEvent) -> Result<()> {
+    async fn submit(&mut self, speech: SpeechSegment) -> Result<()> {
         self.queue
-            .try_send(OutputRequest::Speak(event))
+            .try_send(OutputRequest::Speak(speech))
             .map_err(|_| CoreError::Output("TTS queue is full".into()))?;
         Ok(())
     }
@@ -682,10 +718,14 @@ impl PlaybackControl for MacOutput {
     }
 
     async fn flush(&mut self) -> Result<()> {
+        let (ack, completed) = tokio::sync::oneshot::channel();
         self.queue
-            .send(OutputRequest::Flush)
+            .send(OutputRequest::Flush(ack))
             .await
             .map_err(|_| CoreError::Output("TTS worker stopped".into()))?;
+        completed
+            .await
+            .map_err(|_| CoreError::Output("TTS worker dropped flush acknowledgement".into()))?;
         self.send_command(PlayerCommand {
             cmd: "flush",
             token: None,
@@ -746,12 +786,39 @@ mod tests {
         }
     }
 
+    fn test_origin() -> RunContext {
+        RunContext {
+            session_id: Uuid::nil(),
+            run_id: Uuid::nil(),
+            epoch: 1,
+            source_generation: 0,
+        }
+    }
+
+    fn test_push(
+        assembler: &mut SpeechAssembler,
+        event: TranslationEvent,
+    ) -> Option<TranslationEvent> {
+        assembler
+            .push(SpeechSegment {
+                event,
+                origin: test_origin(),
+            })
+            .map(|speech| speech.event)
+    }
+
+    fn test_finish(assembler: &mut SpeechAssembler) -> Option<TranslationEvent> {
+        assembler.finish().map(|speech| speech.event)
+    }
+
     #[test]
     fn speech_emits_a_complete_sentence_without_waiting() {
         let mut assembler = SpeechAssembler::default();
-        let speech = assembler
-            .push(event(0, "A complete sentence.", "一个完整的句子。"))
-            .expect("complete sentence");
+        let speech = test_push(
+            &mut assembler,
+            event(0, "A complete sentence.", "一个完整的句子。"),
+        )
+        .expect("complete sentence");
         assert_eq!(speech.translated_text, "一个完整的句子。");
         assert_eq!(speech.source_end_ns, Some(800_000_000));
     }
@@ -759,20 +826,16 @@ mod tests {
     #[test]
     fn speech_uses_a_short_first_phrase_then_longer_follow_up_phrases() {
         let mut assembler = SpeechAssembler::default();
-        assert!(assembler.push(event(0, "first", "第一")).is_none());
-        let first = assembler
-            .push(event(1, "second", "第二"))
-            .expect("first phrase");
+        assert!(test_push(&mut assembler, event(0, "first", "第一")).is_none());
+        let first = test_push(&mut assembler, event(1, "second", "第二")).expect("first phrase");
         assert_eq!(first.translated_text, "第一第二");
         assert_eq!(first.source_start_ns, Some(0));
         assert_eq!(first.source_end_ns, Some(1_600_000_000));
         assert_eq!(first.segment_id, "segment-1");
 
-        assert!(assembler.push(event(2, "third", "第三")).is_none());
-        assert!(assembler.push(event(3, "fourth", "第四")).is_none());
-        let second = assembler
-            .push(event(4, "fifth", "第五"))
-            .expect("second phrase");
+        assert!(test_push(&mut assembler, event(2, "third", "第三")).is_none());
+        assert!(test_push(&mut assembler, event(3, "fourth", "第四")).is_none());
+        let second = test_push(&mut assembler, event(4, "fifth", "第五")).expect("second phrase");
         assert_eq!(second.translated_text, "第三第四第五");
         assert_eq!(second.source_end_ns, Some(4_000_000_000));
         assert_eq!(second.source_start_ns, Some(1_600_000_000));
@@ -781,10 +844,116 @@ mod tests {
     #[test]
     fn finish_releases_a_short_trailing_phrase_and_flush_discards_it() {
         let mut assembler = SpeechAssembler::default();
-        assert!(assembler.push(event(0, "short", "短句")).is_none());
-        assert_eq!(assembler.finish().unwrap().translated_text, "短句");
-        assert!(assembler.push(event(1, "stale", "旧内容")).is_none());
+        assert!(test_push(&mut assembler, event(0, "short", "短句")).is_none());
+        assert_eq!(test_finish(&mut assembler).unwrap().translated_text, "短句");
+        assert!(test_push(&mut assembler, event(1, "stale", "旧内容")).is_none());
         assembler.clear();
-        assert!(assembler.finish().is_none());
+        assert!(test_finish(&mut assembler).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn flush_acknowledges_prior_core_speech_before_native_flush() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let player = root.path().join("fake-player.py");
+        let commands = root.path().join("commands.jsonl");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+for line in sys.stdin:
+    command = json.loads(line)
+    with Path({commands:?}).open("a", encoding="utf-8") as output:
+        output.write(json.dumps({{"cmd": command["cmd"]}}) + "\n")
+"#,
+            commands = commands.to_string_lossy().to_string()
+        );
+        tokio::fs::write(&player, script).await.unwrap();
+        let mut permissions = std::fs::metadata(&player).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&player, permissions).unwrap();
+        let (sender, mut receiver) = mpsc::channel(64);
+        let mut output = MacOutput::start(MacOutputStart {
+            player_path: player.to_string_lossy().into_owned(),
+            cache_dir: root.path().to_string_lossy().into_owned(),
+            voice: None,
+            speech_rate: None,
+            latency_mode: LatencyMode::Balanced,
+            session_id: Uuid::nil(),
+            epoch: 1,
+            first_token: 1,
+            sender,
+        })
+        .await
+        .unwrap();
+
+        let origin = crate::run::RunContext {
+            session_id: Uuid::nil(),
+            run_id: Uuid::new_v4(),
+            epoch: 1,
+            source_generation: 7,
+        };
+        output
+            .submit(SpeechSegment {
+                event: event(0, "complete", "完整句子。"),
+                origin,
+            })
+            .await
+            .unwrap();
+        output.flush().await.unwrap();
+        let playback = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if let Some(OutputSignal::Playback { event, origin }) = receiver.recv().await
+                    && event.token == 1
+                    && event.event_type == PlaybackEventType::Queued
+                {
+                    break (event, origin);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(playback.1, Some(origin));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if tokio::fs::read_to_string(&commands)
+                    .await
+                    .map(|contents| contents.lines().count() >= 4)
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let commands = tokio::fs::read_to_string(&commands).await.unwrap();
+        let commands = commands
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<serde_json::Value>(line).unwrap()["cmd"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        let speak = commands
+            .iter()
+            .position(|command| command == "speak")
+            .unwrap();
+        let flush = commands
+            .iter()
+            .position(|command| command == "flush")
+            .unwrap();
+        assert!(
+            speak < flush,
+            "Core speech must reach the player before native flush: {commands:?}"
+        );
+        output.stop().await.unwrap();
     }
 }
