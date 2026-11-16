@@ -48,6 +48,10 @@ pub(crate) struct ExportSnapshot {
 /// external read-only tools to inspect a consistent snapshot while Core runs.
 pub(crate) struct Store {
     connection: Arc<Mutex<Connection>>,
+    #[cfg(test)]
+    fail_session_saves: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_token_reads: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
@@ -130,6 +134,10 @@ impl Store {
             .map_err(|error| CoreError::Storage(error.to_string()))?;
         Ok(Arc::new(Self {
             connection: Arc::new(Mutex::new(connection)),
+            #[cfg(test)]
+            fail_session_saves: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_token_reads: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -149,7 +157,26 @@ impl Store {
         .map_err(|error| CoreError::Storage(format!("database task failed: {error}")))?
     }
 
+    #[cfg(test)]
+    pub fn fail_session_saves(&self) {
+        self.fail_session_saves
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub fn fail_token_reads(&self) {
+        self.fail_token_reads
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     pub async fn save_session(&self, stored: StoredSession) -> Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_session_saves
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(CoreError::Storage("injected session save failure".into()));
+        }
         self.run(move |connection| {
             upsert_session(connection, &stored, true)?;
             Ok(())
@@ -269,6 +296,15 @@ impl Store {
     }
 
     pub async fn highest_speech_token(&self, session_id: Uuid) -> Result<u64> {
+        #[cfg(test)]
+        if self
+            .fail_token_reads
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Err(CoreError::Storage(
+                "injected speech token read failure".into(),
+            ));
+        }
         self.run(move |connection| {
             let maximum = connection.query_row(
                 "SELECT COALESCE(MAX(token), 0) FROM speech_segments WHERE session_id = ?1",

@@ -105,7 +105,7 @@ struct RunState {
 }
 
 /// Owns capture-run identity, source generations and the cumulative media clock.
-/// Lifecycle resources stay in Session; all decisions about which data may write
+/// Lifecycle resources stay in CaptureRuntime; all decisions about which data may write
 /// to a run, and where that data belongs on its timeline, are made here.
 pub struct CaptureRun {
     session_id: Uuid,

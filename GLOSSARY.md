@@ -16,6 +16,10 @@ _Avoid_: 用模型进程寿命或 epoch 数值代替 run 身份
 run module 为每次 run 生成的内部唯一身份；segment 的不透明标识包含它，因此跨 run 和 Core 重启不会复用。
 _Avoid_: 把 epoch、WebSocket sequence 或 instance_id 当作 RunId
 
+**CaptureRuntime**:
+同一 run 内采集与译文输出的运行资源生命周期及恢复连续性；资源替换不产生新 run 或新源代际，也不重置源时间线。
+_Avoid_: 用模型进程寿命、会话寿命或公开会话状态代替 CaptureRuntime
+
 **源时间线**:
 同一会话按已接受源音频的有效媒体时长累计的时间轴；模型处理、重放和播放不推进它，已接受后丢弃的音频保留时间空洞。
 _Avoid_: 采集墙钟、播放时间线
