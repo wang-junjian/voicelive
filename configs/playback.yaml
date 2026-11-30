@@ -1,4 +1,6 @@
-latency_mode: balanced
+playback:
+  fast_pace: true
+  catchup: false
 queue:
   max_frames: 64
   max_buffered_duration_us: 6400000

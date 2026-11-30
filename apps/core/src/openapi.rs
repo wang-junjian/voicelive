@@ -19,6 +19,7 @@ struct SchemaInventory {
     title: SessionTitle,
     source_selection: SourceSelection,
     direction: DirectionSelection,
+    playback: PlaybackPolicy,
     latency: LatencySelection,
     media_query: MediaUploadQuery,
     history: Vec<SubtitleCue>,
@@ -132,6 +133,7 @@ fn document() -> Value {
         ("/stop-model", "post", None),
         ("/source", "put", Some("SourceSelection")),
         ("/latency-mode", "put", Some("LatencySelection")),
+        ("/playback-policy", "put", Some("PlaybackPolicy")),
         ("/direction", "put", Some("DirectionSelection")),
     ];
     for (suffix, method, body) in session_routes {

@@ -117,11 +117,19 @@ components:
       additionalProperties: false
       properties:
         latency_mode:
-          $ref: '#/components/schemas/LatencyMode'
+          anyOf:
+          - $ref: '#/components/schemas/LatencyMode'
+          - type: 'null'
+          description: Accepted from older consoles. It is migrated to playback and never serialized.
         mute_original:
           type: boolean
         output:
           $ref: '#/components/schemas/OutputConfig'
+        playback:
+          $ref: '#/components/schemas/PlaybackPolicy'
+          default:
+            catchup: false
+            fast_pace: true
         queue:
           $ref: '#/components/schemas/QueuePolicy'
         source:
@@ -132,7 +140,6 @@ components:
       - source
       - translator
       - output
-      - latency_mode
       - queue
       - mute_original
       type: object
@@ -176,6 +183,23 @@ components:
       - expired
       - failed
       type: string
+    PlaybackPolicy:
+      additionalProperties: false
+      properties:
+        catchup:
+          description: |-
+            Drop the oldest closed pending phrases when backlog exceeds six seconds,
+            until it returns to four seconds. Active speech and subtitles stay intact.
+          type: boolean
+        fast_pace:
+          description: |-
+            Speed up through 1.0, 1.15, 1.30 and 1.50 as playback backlog grows.
+            When false, playback stays at 1.0.
+          type: boolean
+      required:
+      - fast_pace
+      - catchup
+      type: object
     QueuePolicy:
       properties:
         max_buffered_duration_us:
@@ -1689,6 +1713,99 @@ paths:
         format: uuid
         type: string
     post:
+      responses:
+        '200':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionSnapshot'
+          description: Current authoritative session snapshot
+          headers:
+            X-Request-Id:
+              schema:
+                format: uuid
+                type: string
+        '400':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInfo'
+          description: Structured error; retryable is authoritative for retry decisions
+          headers:
+            X-Request-Id:
+              schema:
+                format: uuid
+                type: string
+        '404':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInfo'
+          description: Structured error; retryable is authoritative for retry decisions
+          headers:
+            X-Request-Id:
+              schema:
+                format: uuid
+                type: string
+        '409':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInfo'
+          description: Structured error; retryable is authoritative for retry decisions
+          headers:
+            X-Request-Id:
+              schema:
+                format: uuid
+                type: string
+        '422':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInfo'
+          description: Structured error; retryable is authoritative for retry decisions
+          headers:
+            X-Request-Id:
+              schema:
+                format: uuid
+                type: string
+        '500':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInfo'
+          description: Structured error; retryable is authoritative for retry decisions
+          headers:
+            X-Request-Id:
+              schema:
+                format: uuid
+                type: string
+        '503':
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorInfo'
+          description: Structured error; retryable is authoritative for retry decisions
+          headers:
+            X-Request-Id:
+              schema:
+                format: uuid
+                type: string
+  /api/sessions/{id}/playback-policy:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema:
+        format: uuid
+        type: string
+    put:
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PlaybackPolicy'
+        required: true
       responses:
         '200':
           content:

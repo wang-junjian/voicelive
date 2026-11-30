@@ -138,6 +138,10 @@ async fn main() {
         .route("/api/sessions/{id}/stop-model", post(stop_model))
         .route("/api/sessions/{id}/source", put(set_source))
         .route("/api/sessions/{id}/latency-mode", put(set_latency_mode))
+        .route(
+            "/api/sessions/{id}/playback-policy",
+            put(set_playback_policy),
+        )
         .route("/api/sessions/{id}/direction", put(set_direction))
         .route(
             "/api/sessions/{id}/history",
@@ -231,11 +235,12 @@ async fn default_config() -> Json<PipelineConfig> {
         },
         output: OutputConfig::MacosSystem {
             voice: Some("Tingting".into()),
-            // Synthesize near natural speed; playback fits each phrase to its
-            // source duration and only adds catch-up when real backlog exists.
+            // Synthesize near natural speed. The native player applies the
+            // independent pacing and catch-up switches after synthesis.
             speech_rate: Some(220),
         },
-        latency_mode: LatencyMode::Balanced,
+        playback: PlaybackPolicy::default(),
+        latency_mode: None,
         queue: QueuePolicy::default(),
         mute_original: true,
     })
@@ -426,7 +431,19 @@ async fn set_latency_mode(
     Json(selection): Json<LatencySelection>,
 ) -> Result<Json<SessionSnapshot>, ApiError> {
     let session = state.manager.get(id).await?;
-    session.set_latency_mode(selection.latency_mode).await?;
+    session
+        .set_playback_policy(PlaybackPolicy::from_latency_mode(selection.latency_mode))
+        .await?;
+    Ok(Json(session.snapshot().await))
+}
+
+async fn set_playback_policy(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(policy): Json<PlaybackPolicy>,
+) -> Result<Json<SessionSnapshot>, ApiError> {
+    let session = state.manager.get(id).await?;
+    session.set_playback_policy(policy).await?;
     Ok(Json(session.snapshot().await))
 }
 

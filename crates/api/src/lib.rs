@@ -143,6 +143,42 @@ pub enum LatencyMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PlaybackPolicy {
+    /// Speed up through 1.0, 1.15, 1.30 and 1.50 as playback backlog grows.
+    /// When false, playback stays at 1.0.
+    pub fast_pace: bool,
+    /// Drop the oldest closed pending phrases when backlog exceeds six seconds,
+    /// until it returns to four seconds. Active speech and subtitles stay intact.
+    pub catchup: bool,
+}
+
+impl Default for PlaybackPolicy {
+    fn default() -> Self {
+        Self {
+            fast_pace: true,
+            catchup: false,
+        }
+    }
+}
+
+impl PlaybackPolicy {
+    pub fn from_latency_mode(mode: LatencyMode) -> Self {
+        match mode {
+            LatencyMode::LowLatency => Self {
+                fast_pace: true,
+                catchup: true,
+            },
+            LatencyMode::Balanced => Self::default(),
+            LatencyMode::Complete => Self {
+                fast_pace: false,
+                catchup: false,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OverflowBehavior {
     BlockProducer,
@@ -177,7 +213,11 @@ pub struct PipelineConfig {
     pub source: SourceConfig,
     pub translator: TranslatorConfig,
     pub output: OutputConfig,
-    pub latency_mode: LatencyMode,
+    /// Accepted from older consoles. It is migrated to playback and never serialized.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_mode: Option<LatencyMode>,
+    #[serde(default)]
+    pub playback: PlaybackPolicy,
     pub queue: QueuePolicy,
     pub mute_original: bool,
 }
@@ -188,9 +228,18 @@ impl Default for PipelineConfig {
             source: SourceConfig::default(),
             translator: TranslatorConfig::default(),
             output: OutputConfig::default(),
-            latency_mode: LatencyMode::Balanced,
+            latency_mode: None,
+            playback: PlaybackPolicy::default(),
             queue: QueuePolicy::default(),
             mute_original: true,
+        }
+    }
+}
+
+impl PipelineConfig {
+    pub fn migrate_legacy(&mut self) {
+        if let Some(mode) = self.latency_mode.take() {
+            self.playback = PlaybackPolicy::from_latency_mode(mode);
         }
     }
 }

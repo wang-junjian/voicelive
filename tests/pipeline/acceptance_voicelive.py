@@ -148,9 +148,26 @@ def main():
             session = request(f"/api/sessions/{sid}/title", "PUT", {"title": "验收 · 声译"})
             assert session["title"] == "验收 · 声译"
             session = request(
+                f"/api/sessions/{sid}/playback-policy", "PUT",
+                {"fast_pace": False, "catchup": True},
+            )
+            assert session["config"]["playback"] == {"fast_pace": False, "catchup": True}
+            legacy = request(
                 f"/api/sessions/{sid}/latency-mode", "PUT", {"latency_mode": "complete"}
             )
-            assert session["config"]["latency_mode"] == "complete"
+            assert legacy["config"]["playback"] == {"fast_pace": False, "catchup": False}
+            assert "latency_mode" not in legacy["config"]
+            session = request(
+                f"/api/sessions/{sid}/playback-policy", "PUT",
+                {"fast_pace": False, "catchup": True},
+            )
+            legacy_config = mock_config()
+            legacy_config.pop("playback", None)
+            legacy_config["latency_mode"] = "complete"
+            legacy_session = request("/api/sessions", "POST", legacy_config)
+            assert legacy_session["config"]["playback"] == {"fast_pace": False, "catchup": False}
+            assert "latency_mode" not in legacy_session["config"]
+            request(f"/api/sessions/{legacy_session['session_id']}", "DELETE")
             request(f"/api/sessions/{sid}/prepare", "POST", {})
             wait_for(
                 lambda: request(f"/api/sessions/{sid}")["state"] == "ready",
@@ -184,7 +201,7 @@ def main():
             restored = request(f"/api/sessions/{sid}")
             assert restored["state"] == "idle", restored
             assert restored["title"] == "验收 · 声译"
-            assert restored["config"]["latency_mode"] == "complete"
+            assert restored["config"]["playback"] == {"fast_pace": False, "catchup": True}
             assert restored["metrics"]["captured_duration_us"] > 0
             restored_settings = request(f"/api/sessions/{settings_id}")
             assert restored_settings["state"] == "idle"

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import json
 import math
-import os
 from pathlib import Path
 import select
 import struct
@@ -20,6 +19,8 @@ process = subprocess.Popen(
     text=True,
 )
 events = []
+process.stdin.write(json.dumps({"cmd": "policy", "fast_pace": False, "catchup": False}) + "\n")
+process.stdin.flush()
 try:
     for token in (1, 2, 3):
         path = CACHE / f"continuity-{token}.wav"
@@ -74,17 +75,17 @@ try:
         if any(event.get("type") == "error" for event in events):
             break
     scheduled = {event["token"]: event for event in events if event.get("type") == "scheduled"}
-    expected_rates = {4: 1.25, 5: 0.85, 6: 1.0}
+    expected_rates = {4: 1.0, 5: 1.0, 6: 1.0}
     for token, expected in expected_rates.items():
         assert abs(scheduled[token]["rate"] - expected) < 0.01, (token, scheduled[token], events)
-    assert abs((scheduled[5]["start_time"] - scheduled[4]["start_time"]) - 1 / 1.25) < 0.03, events
-    assert abs((scheduled[6]["start_time"] - scheduled[5]["start_time"]) - 1 / 0.85) < 0.03, events
+    assert abs((scheduled[5]["start_time"] - scheduled[4]["start_time"]) - 1.0) < 0.03, events
+    assert abs((scheduled[6]["start_time"] - scheduled[5]["start_time"]) - 1.0) < 0.03, events
     assert any(event.get("type") == "done" and event.get("token") == 6 for event in events), events
     print(json.dumps({
         "ok": True,
         "schedule_gaps_ms": [round((scheduled[token + 1]["start_time"] - scheduled[token]["start_time"]) * 1000, 1) for token in (1, 2)],
         "rates": [scheduled[token]["rate"] for token in (1, 2, 3)],
-        "adaptive_rates": [scheduled[token]["rate"] for token in (4, 5, 6)],
+        "fixed_rates": [scheduled[token]["rate"] for token in (4, 5, 6)],
         "playback_finished": sum(event.get("type") == "done" for event in events),
     }))
 finally:

@@ -100,7 +100,8 @@ impl SessionManager {
         Ok(manager)
     }
 
-    pub async fn create(&self, config: PipelineConfig) -> Result<Arc<Session>> {
+    pub async fn create(&self, mut config: PipelineConfig) -> Result<Arc<Session>> {
+        config.migrate_legacy();
         // Creating a draft has no side effect on an active meeting. Capture ownership
         // changes only when prepare/start explicitly moves the resident model.
         let session = Arc::new(Session::new_with_store(
@@ -1171,20 +1172,20 @@ impl Session {
         Ok(())
     }
 
-    pub async fn set_latency_mode(&self, mode: LatencyMode) -> Result<()> {
+    pub async fn set_playback_policy(&self, policy: PlaybackPolicy) -> Result<()> {
         let operation = self.lifecycle.begin().await;
         let state = *self.state.lock().await;
         if matches!(state, SessionState::Stopping | SessionState::Preparing) {
             return Err(CoreError::InvalidState(format!(
-                "cannot change voice policy while {state:?}"
+                "cannot change playback policy while {state:?}"
             )));
         }
-        self.config.write().await.latency_mode = mode;
+        self.config.write().await.playback = policy;
         operation
-            .run_with_timeout(LIFECYCLE_IO_TIMEOUT, "changing voice policy", async {
+            .run_with_timeout(LIFECYCLE_IO_TIMEOUT, "changing playback policy", async {
                 let mut runtime = self.runtime.lock().await;
                 match runtime.as_mut() {
-                    Some(runtime) => runtime.set_latency_mode(mode).await,
+                    Some(runtime) => runtime.set_playback_policy(policy).await,
                     None => Ok(()),
                 }
             })
@@ -1192,13 +1193,14 @@ impl Session {
         self.persist().await?;
         self.emit(SessionEventKind::State {
             state,
-            message: Some("voice policy updated".into()),
+            message: Some("playback policy updated".into()),
         })
         .await;
         Ok(())
     }
 
-    pub async fn reconfigure(self: &Arc<Self>, config: PipelineConfig) -> Result<()> {
+    pub async fn reconfigure(self: &Arc<Self>, mut config: PipelineConfig) -> Result<()> {
+        config.migrate_legacy();
         let operation = self.lifecycle.begin().await;
         let state = *self.state.lock().await;
         if state != SessionState::Idle && state != SessionState::Faulted {

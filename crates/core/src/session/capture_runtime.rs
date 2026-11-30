@@ -4,7 +4,7 @@ use crate::output::{OutputPaths, OutputRunner, OutputSignal, PlaybackControl, Sp
 use crate::run::{CaptureRun, RunContext, RunError, RunResources};
 use crate::source::{RunningSource, SourceEvent, SourceStartOptions, start_source};
 use crate::translator::{RunningTranslator, TranslatorSignal};
-use simulmt_api::{AudioFrame, LatencyMode, PipelineConfig};
+use simulmt_api::{AudioFrame, PipelineConfig, PlaybackPolicy};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use tokio::sync::{Mutex, mpsc};
@@ -186,7 +186,7 @@ impl CaptureRuntime {
                         player_path: &session.options.deployment.player_path,
                         cache_dir: &session.options.cache_dir(),
                     },
-                    config.latency_mode,
+                    config.playback,
                     session.id,
                     epoch,
                     first_speech_token,
@@ -275,9 +275,9 @@ impl CaptureRuntime {
             .await
     }
 
-    pub(super) async fn set_latency_mode(&mut self, mode: LatencyMode) -> Result<()> {
+    pub(super) async fn set_playback_policy(&mut self, policy: PlaybackPolicy) -> Result<()> {
         if let Some(output) = self.output.as_mut() {
-            output.set_latency_mode(mode).await?;
+            output.set_playback_policy(policy).await?;
         }
         Ok(())
     }
@@ -417,7 +417,7 @@ impl CaptureRuntime {
                         player_path: &session.options.deployment.player_path,
                         cache_dir: &session.options.cache_dir(),
                     },
-                    config.latency_mode,
+                    config.playback,
                     session.id,
                     epoch,
                     first_speech_token,
@@ -683,7 +683,8 @@ mod tests {
     use crate::session::{CoreOptions, DeploymentConfig};
     use crate::translator::TranslatorSignal;
     use simulmt_api::{
-        AudioFrame, LatencyMode, OutputConfig, SourceConfig, TranslationEvent, TranslationEventType,
+        AudioFrame, OutputConfig, PlaybackPolicy, SourceConfig, TranslationEvent,
+        TranslationEventType,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -728,7 +729,7 @@ mod tests {
             Ok(())
         }
 
-        async fn set_latency_mode(&mut self, _mode: LatencyMode) -> Result<()> {
+        async fn set_playback_policy(&mut self, _policy: PlaybackPolicy) -> Result<()> {
             Ok(())
         }
 

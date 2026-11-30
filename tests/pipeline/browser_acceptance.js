@@ -96,11 +96,21 @@ fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
 
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
+  await page.route("**/api/default-config", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    delete json.playback;
+    json.latency_mode = "balanced";
+    await route.fulfill({ response, json });
+  });
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto(`http://127.0.0.1:${port}/#auth=${token}`, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => document.querySelector("#sessionTitle")?.value === "秋季发布会 · 双语同传");
   assert.equal(await page.locator(".brand-name").textContent(), "声译");
-  assert.equal((await page.locator(".strategy-option").allTextContents()).join("/"), "实时/均衡/保真");
+  assert.equal(await page.locator("#speedSummary").textContent(), "快速播报");
+  assert.equal(await page.locator("#playbackControl [data-playback]").count(), 2);
+  assert.equal(await page.locator('#playbackControl [data-playback="fast_pace"]').isChecked(), true);
+  assert.equal(await page.locator('#playbackControl [data-playback="catchup"]').isChecked(), false);
   assert.equal(await page.locator("#sessionTotal").textContent(), "01");
   assert.equal(await page.locator("#newSession").textContent(), "新同传");
   assert.equal(await page.getByText("PRIVATE WORKSPACE", { exact: true }).count(), 0);
@@ -123,10 +133,21 @@ fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
   const renameResponse = await renameResponseEvent;
   assert.equal(renameResponse.status(), 200, await renameResponse.text());
   await page.waitForFunction(() => document.querySelector(".session-item-title")?.textContent === "产品验收 · 声译");
-  await page.locator('#strategyControl [data-policy="complete"]').click();
-  await page.waitForFunction(() => localStorage.getItem("voicelive.policy") === "complete");
+  await page.locator("#speedButton").click();
+  await page.locator('#playbackControl [data-playback="fast_pace"]').uncheck();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("voicelive.playback"))?.fast_pace === false);
+  await page.locator('#playbackControl [data-playback="catchup"]').check();
+  await page.waitForFunction(() => JSON.parse(localStorage.getItem("voicelive.playback"))?.catchup === true);
+  assert.equal(await page.locator("#speedMenu").isVisible(), true);
+  assert.equal(await page.locator("#speedButton").getAttribute("aria-expanded"), "true");
+  await waitFor(async () => {
+    const snapshot = await api(`/api/sessions/${id}`);
+    return snapshot.config.playback.fast_pace === false && snapshot.config.playback.catchup === true;
+  }, "playback switches did not reach Core");
   await page.locator("#openSettings").click();
-  await page.waitForSelector('#panelContent .policy-card.selected[data-policy="complete"]');
+  await page.waitForSelector("#panelContent .playback-settings");
+  assert.equal(await page.locator('#panelContent [data-playback="fast_pace"]').isChecked(), false);
+  assert.equal(await page.locator('#panelContent [data-playback="catchup"]').isChecked(), true);
   assert.equal(await page.locator("#panelTitle").textContent(), "设置");
   assert.equal(await page.locator("#panelContent").getByText("会话概览").count(), 0);
   await page.locator("#closePanel").click();
@@ -152,7 +173,9 @@ fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
   await page.waitForFunction(() => document.querySelector("#sessionTitle")?.value === "产品验收 · 声译");
   await page.waitForSelector(".segment");
   assert.equal(await page.locator("#sessionTotal").textContent(), "01");
-  assert.equal(await page.locator('#strategyControl [data-policy="complete"]').getAttribute("aria-pressed"), "true");
+  assert.equal(await page.locator('#playbackControl [data-playback="fast_pace"]').isChecked(), false);
+  assert.equal(await page.locator('#playbackControl [data-playback="catchup"]').isChecked(), true);
+  assert.equal(await page.locator("#speedSummary").textContent(), "固定原速 · 追平");
   assert.equal(await page.evaluate(() => localStorage.getItem("voicelive.session")), id);
   await page.screenshot({ path: path.join(root, "runtime", "voicelive-desktop-acceptance.png"), fullPage: true });
 
@@ -163,11 +186,18 @@ fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
   await page.goto(`http://127.0.0.1:${port}/`, { waitUntil: "domcontentloaded" });
   await page.waitForSelector("#openSettings");
   await page.locator("#openSettings").click();
-  await page.waitForSelector("#panelContent .policy-list");
+  await page.waitForSelector("#panelContent .playback-settings");
   assert.equal(await page.locator(".debug-metrics").count(), 0);
   await page.locator("#closePanel").click();
 
+  const createResponseEvent = page.waitForResponse(response => response.url().endsWith("/api/sessions") && response.request().method() === "POST");
   await page.locator("#newSession").click();
+  const createResponse = await createResponseEvent;
+  assert.equal(createResponse.status(), 200, await createResponse.text());
+  const createBody = createResponse.request().postDataJSON();
+  assert.equal(createBody.latency_mode, undefined);
+  assert.equal(createBody.playback.fast_pace, false);
+  assert.equal(createBody.playback.catchup, true);
   await page.waitForFunction(() => document.querySelector("#sessionTotal")?.textContent === "02");
   const secondId = await page.evaluate(() => localStorage.getItem("voicelive.session"));
   assert.equal((await api(`/api/sessions/${secondId}`)).state, "idle");
@@ -253,6 +283,15 @@ fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
   await page.waitForFunction(() => document.querySelector("#sessionTitle")?.value === "产品验收 · 声译");
   await page.waitForSelector(".segment");
   await page.screenshot({ path: path.join(root, "runtime", "voicelive-mobile-acceptance.png"), fullPage: true });
+  await page.evaluate(() => {
+    localStorage.removeItem("voicelive.playback");
+    localStorage.setItem("voicelive.policy", "complete");
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => document.querySelector("#sessionTitle")?.value === "产品验收 · 声译");
+  assert.equal(await page.locator('#playbackControl [data-playback="fast_pace"]').isChecked(), false);
+  assert.equal(await page.locator('#playbackControl [data-playback="catchup"]').isChecked(), false);
+  assert.equal(await page.locator("#speedSummary").textContent(), "固定原速");
   assert.deepEqual(errors, []);
 
   await api(`/api/sessions/${id}/stop-model`, "POST", {});
@@ -263,6 +302,7 @@ fs.mkdirSync(path.join(root, "runtime"), { recursive: true });
     playback_events: true,
     download: "srt",
     refresh_restore: true,
+    legacy_preference_migration: true,
     debug_not_sticky: true,
     create_delete: true,
     model_handoff: true,

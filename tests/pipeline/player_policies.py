@@ -21,20 +21,25 @@ with wave.open(str(WAV), "wb") as output:
     output.writeframes(b"".join(frames))
 
 
-def start_player(mode):
+def send(process, command):
+    process.stdin.write(json.dumps(command) + "\n")
+    process.stdin.flush()
+
+
+def start_player(fast_pace, catchup):
     process = subprocess.Popen(
         [str(HOST)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, text=True,
     )
-    process.stdin.write(json.dumps({"cmd": "policy", "latency_mode": mode}) + "\n")
+    send(process, {"cmd": "policy", "fast_pace": fast_pace, "catchup": catchup})
     return process
 
 
-def play(process, token, source_duration_ms):
-    process.stdin.write(json.dumps({
+def play(process, token, source_duration_ms=1000):
+    send(process, {
         "cmd": "play", "token": token, "path": str(WAV),
         "source_duration_ms": source_duration_ms,
-    }) + "\n")
+    })
 
 
 def read_until(process, events, predicate, timeout=10):
@@ -50,60 +55,113 @@ def read_until(process, events, predicate, timeout=10):
     assert not any(event.get("type") == "error" for event in events), events
 
 
-def verify_rates(mode, expected):
-    process = start_player(mode)
+def scheduled(events):
+    return [event for event in events if event.get("type") == "scheduled"]
+
+
+def verify_gradient(seconds, expected):
+    process = start_player(fast_pace=True, catchup=False)
     events = []
     try:
-        for token, duration in enumerate((500, 2000, 1000), 1):
-            play(process, token, duration)
-        process.stdin.flush()
-        read_until(process, events, lambda items: len([
-            event for event in items if event.get("type") == "scheduled"
-        ]) >= 3)
-        scheduled = {event["token"]: event for event in events if event.get("type") == "scheduled"}
-        assert set(scheduled) == {1, 2, 3}, (mode, events)
-        actual = [scheduled[token]["rate"] for token in (1, 2, 3)]
-        for value, target in zip(actual, expected):
-            assert abs(value - target) < 0.01, (mode, actual, events)
+        send(process, {"cmd": "pause"})
+        for token in range(1, seconds + 1):
+            play(process, token, 0 if seconds == 1 else 1000)
+        send(process, {"cmd": "resume"})
+        read_until(process, events, lambda items: len(scheduled(items)) >= min(seconds, 2))
+        actual = [event["rate"] for event in scheduled(events)]
+        assert len(actual) == min(seconds, 2), (seconds, events)
+        assert abs(actual[0] - expected) < 0.01, (seconds, actual, events)
+        assert all(1.0 <= value <= 1.5 for value in actual), (seconds, actual, events)
         return actual
     finally:
         process.kill()
         process.wait()
 
 
-def verify_backlog(mode, expected_depth, expected_cancelled):
-    process = start_player(mode)
+def verify_fixed_rate(catchup):
+    process = start_player(fast_pace=False, catchup=catchup)
     events = []
     try:
+        send(process, {"cmd": "pause"})
+        for token in range(1, 7):
+            play(process, token)
+        send(process, {"cmd": "resume"})
+        read_until(process, events, lambda items: len(scheduled(items)) >= 2)
+        actual = [event["rate"] for event in scheduled(events)]
+        assert actual == [1, 1], (catchup, actual, events)
+        return actual
+    finally:
+        process.kill()
+        process.wait()
+
+
+def verify_backlog(fast_pace, catchup, expected_depth, expected_cancelled):
+    process = start_player(fast_pace=fast_pace, catchup=catchup)
+    events = []
+    try:
+        send(process, {"cmd": "pause"})
         for token in range(1, 21):
-            play(process, token, 1000)
-        process.stdin.flush()
+            play(process, token)
         read_until(process, events, lambda items: any(
             event.get("type") == "queue" and event.get("depth") == expected_depth
             for event in items
-        ) and len([event for event in items if event.get("type") == "scheduled"]) >= 2
-        and len([event for event in items if event.get("type") == "cancelled"]) >= expected_cancelled)
+        ) and len([event for event in items if event.get("type") == "cancelled"]) >= expected_cancelled)
         cancelled = [event["token"] for event in events if event.get("type") == "cancelled"]
-        assert len(cancelled) == expected_cancelled, (mode, events)
+        assert len(cancelled) == expected_cancelled, (fast_pace, catchup, events)
+        assert cancelled == list(range(1, expected_cancelled + 1)), cancelled
+        assert not scheduled(events), events
         return cancelled
     finally:
         process.kill()
         process.wait()
 
 
-rates = {
-    "low_latency": verify_rates("low_latency", [1.8, 0.75, 1.0]),
-    "balanced": verify_rates("balanced", [1.25, 0.85, 1.0]),
-    "complete": verify_rates("complete", [1.0, 1.0, 1.0]),
+def verify_live_update_and_active_protection():
+    process = start_player(fast_pace=False, catchup=False)
+    events = []
+    try:
+        for token in range(1, 21):
+            play(process, token)
+        read_until(process, events, lambda items: len(scheduled(items)) >= 2 and any(
+            event.get("type") == "queue" and event.get("depth") == 20 for event in items
+        ))
+        active = {event["token"] for event in scheduled(events)}
+        send(process, {"cmd": "policy", "fast_pace": True, "catchup": True})
+        read_until(process, events, lambda items: any(
+            event.get("type") == "queue" and event.get("depth") == 4 for event in items
+        ) and len([event for event in items if event.get("type") == "cancelled"]) >= 16)
+        cancelled = {event["token"] for event in events if event.get("type") == "cancelled"}
+        assert len(cancelled) == 16, (active, cancelled, events)
+        assert active.isdisjoint(cancelled), (active, cancelled, events)
+        assert all(event["rate"] == 1 for event in scheduled(events)), events
+        return sorted(active), sorted(cancelled)
+    finally:
+        process.kill()
+        process.wait()
+
+
+gradients = {
+    "below_2s": verify_gradient(1, 1.0),
+    "at_2s": verify_gradient(2, 1.15),
+    "at_4s": verify_gradient(4, 1.30),
+    "at_6s": verify_gradient(6, 1.50),
+}
+fixed = {
+    "catchup_off": verify_fixed_rate(catchup=False),
+    "catchup_on": verify_fixed_rate(catchup=True),
 }
 cancelled = {
-    "low_latency": verify_backlog("low_latency", 8, 12),
-    "balanced": verify_backlog("balanced", 15, 5),
-    "complete": verify_backlog("complete", 20, 0),
+    "fast_off_catchup_off": verify_backlog(False, False, 20, 0),
+    "fast_off_catchup_on": verify_backlog(False, True, 5, 15),
+    "fast_on_catchup_off": verify_backlog(True, False, 20, 0),
+    "fast_on_catchup_on": verify_backlog(True, True, 5, 15),
 }
+active, live_cancelled = verify_live_update_and_active_protection()
 print(json.dumps({
     "ok": True,
-    "rates": rates,
-    "cancelled_count": {mode: len(items) for mode, items in cancelled.items()},
-    "fidelity_fixed_rate_and_never_skips": True,
+    "gradients": gradients,
+    "fixed_rate": fixed,
+    "cancelled_count": {name: len(items) for name, items in cancelled.items()},
+    "active_tokens_preserved": active,
+    "live_update_cancelled_count": len(live_cancelled),
 }))

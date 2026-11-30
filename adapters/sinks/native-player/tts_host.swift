@@ -1,13 +1,12 @@
 // simulmt-tts-host — persistent, independently identifiable WAV player.
 // stdin/stdout: newline-delimited JSON. It never shares the captured browser process.
 //
-// Continuous playback:
-//   - synthesize ahead and schedule the next file at the exact end of the
-//     previous one instead of waiting for its completion callback;
-//   - realtime: aggressive source fitting and catch-up, with stale-speech skip;
-//   - balanced: narrow 0.85–1.25x pacing and a higher skip threshold;
-//   - fidelity: fixed 1.0x pacing, never speed up, slow down, or skip speech.
-// Subtitles already delivered upstream are unaffected by speech skipping.
+// Synthesize ahead and schedule the next file at the exact end of the previous one.
+// Playback policy has two independent switches:
+//   - fast pace: use 1.0 / 1.15 / 1.30 / 1.50 rate gradients as backlog grows;
+//   - catchup: above six seconds of backlog, drop the oldest closed pending
+//     phrases until four seconds remain. Active phrases are never cancelled.
+// Grouping, initial buffering, subtitles, and exports do not depend on them.
 
 import Foundation
 import AVFoundation
@@ -20,7 +19,8 @@ struct Command: Decodable {
     let voice: String?
     let rate: UInt32?
     let source_duration_ms: Double?
-    let latency_mode: String?
+    let fast_pace: Bool?
+    let catchup: Bool?
 }
 
 private struct Item {
@@ -33,10 +33,6 @@ private struct Item {
     var announced = false
 }
 
-private let backlogFaster: TimeInterval = 8
-private let backlogSkip: TimeInterval = 15
-private let rateFast: Float = 1.06
-private let rateFaster: Float = 1.12
 private let initialBufferDuration: TimeInterval = 3.2
 private let maximumInitialWait: TimeInterval = 1.2
 
@@ -48,7 +44,8 @@ final class Player: NSObject, AVAudioPlayerDelegate {
     private var hasStartedSpeech = false
     private var firstSpeechReadyAt: TimeInterval?
     private var nextStartTime: TimeInterval = 0
-    private var latencyMode = "balanced"
+    private var fastPace = true
+    private var catchup = false
     private var timer: Timer?
 
     override init() {
@@ -110,7 +107,9 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             case "speak":
                 break
             case "policy":
-                if let mode = command.latency_mode { self.latencyMode = mode }
+                if let fastPace = command.fast_pace { self.fastPace = fastPace }
+                if let catchup = command.catchup { self.catchup = catchup }
+                self.adjustForBacklog()
             case "play":
                 guard let token = command.token, let path = command.path else { return }
                 self.enqueue(token: token, path: path, sourceDurationMs: command.source_duration_ms)
@@ -146,24 +145,15 @@ final class Player: NSObject, AVAudioPlayerDelegate {
             let buffered = pending.reduce(0) { $0 + $1.targetDuration }
             let waited = firstSpeechReadyAt.map { Date().timeIntervalSinceReferenceDate - $0 } ?? 0
             let direct = pending.contains { $0.targetDuration == 0 }
-            let initialBuffer: TimeInterval = latencyMode == "low_latency" ? 0.5 : (latencyMode == "complete" ? 2.4 : initialBufferDuration)
-            let maximumWait: TimeInterval = latencyMode == "low_latency" ? 0.25 : (latencyMode == "complete" ? 2.0 : maximumInitialWait)
-            guard direct || pending.count >= 2 || buffered >= initialBuffer || waited >= maximumWait else { return }
+            guard direct || pending.count >= 2 || buffered >= initialBufferDuration || waited >= maximumInitialWait else { return }
             hasStartedSpeech = true
             firstSpeechReadyAt = nil
         }
         while !paused && !pending.isEmpty && active.count < 2 {
+            let depth = backlog()
             var item = pending.removeFirst()
             let player = item.player
-            let fit = item.targetDuration > 0.05 ? item.duration / item.targetDuration : 1.0
-            switch latencyMode {
-            case "low_latency":
-                item.rate = Float(min(max(fit * catchupMultiplier(), 0.75), 1.8))
-            case "complete":
-                item.rate = 1.0
-            default:
-                item.rate = Float(min(max(fit * catchupMultiplier(), 0.85), 1.25))
-            }
+            item.rate = fastPace ? paceRate(depth) : 1.0
             player.rate = item.rate
             let now = player.deviceCurrentTime
             let start = max(nextStartTime, now + 0.03)
@@ -231,23 +221,16 @@ final class Player: NSObject, AVAudioPlayerDelegate {
         return total
     }
 
-    private func catchupMultiplier() -> TimeInterval {
-        guard latencyMode != "complete" else { return 1 }
-        let depth = backlog()
-        if latencyMode == "low_latency" {
-            if depth > 8 { return 1.3 }
-            if depth > 4 { return 1.15 }
-            return 1
-        }
-        if depth > 12 { return TimeInterval(rateFaster) }
-        if depth > backlogFaster { return TimeInterval(rateFast) }
-        return 1
+    private func paceRate(_ depth: TimeInterval) -> Float {
+        if depth >= 6 { return 1.50 }
+        if depth >= 4 { return 1.30 }
+        if depth >= 2 { return 1.15 }
+        return 1.0
     }
 
     private func adjustForBacklog() {
-        guard latencyMode != "complete" else { return }
-        let skipThreshold = latencyMode == "low_latency" ? 8.0 : backlogSkip
-        while backlog() > skipThreshold, let index = pending.firstIndex(where: { $0.token != 0 }) {
+        guard catchup, backlog() > 6 else { return }
+        while backlog() > 4, let index = pending.firstIndex(where: { $0.token != 0 }) {
             let dropped = pending.remove(at: index)
             emit("cancelled", token: dropped.token)
             reportDepth()
@@ -464,8 +447,8 @@ DispatchQueue.global(qos: .userInitiated).async {
         }
     }
     DispatchQueue.main.async {
-        synthesizer.handle(Command(cmd: "stop", token: nil, path: nil, text: nil, voice: nil, rate: nil, source_duration_ms: nil, latency_mode: nil))
-        player.handle(Command(cmd: "stop", token: nil, path: nil, text: nil, voice: nil, rate: nil, source_duration_ms: nil, latency_mode: nil))
+        synthesizer.handle(Command(cmd: "stop", token: nil, path: nil, text: nil, voice: nil, rate: nil, source_duration_ms: nil, fast_pace: nil, catchup: nil))
+        player.handle(Command(cmd: "stop", token: nil, path: nil, text: nil, voice: nil, rate: nil, source_duration_ms: nil, fast_pace: nil, catchup: nil))
     }
 }
 

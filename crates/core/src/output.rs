@@ -4,7 +4,9 @@ use crate::run::RunContext;
 use crate::time::monotonic_ns;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use simulmt_api::{LatencyMode, OutputConfig, PlaybackEvent, PlaybackEventType, TranslationEvent};
+use simulmt_api::{
+    OutputConfig, PlaybackEvent, PlaybackEventType, PlaybackPolicy, TranslationEvent,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -32,7 +34,7 @@ pub enum OutputSignal {
 pub trait PlaybackControl: Send {
     fn playback_pid(&self) -> Option<u32>;
     async fn submit(&mut self, speech: SpeechSegment) -> Result<()>;
-    async fn set_latency_mode(&mut self, mode: LatencyMode) -> Result<()>;
+    async fn set_playback_policy(&mut self, policy: PlaybackPolicy) -> Result<()>;
     async fn set_voice(&mut self, voice: String) -> Result<()>;
     async fn finish(&mut self) -> Result<()>;
     async fn pause(&mut self) -> Result<()>;
@@ -52,7 +54,7 @@ impl OutputRunner {
     pub async fn start(
         config: &OutputConfig,
         paths: OutputPaths<'_>,
-        latency_mode: LatencyMode,
+        playback: PlaybackPolicy,
         session_id: Uuid,
         epoch: u64,
         first_token: u64,
@@ -68,7 +70,7 @@ impl OutputRunner {
                 cache_dir: paths.cache_dir.to_string_lossy().into_owned(),
                 voice: voice.clone(),
                 speech_rate: *speech_rate,
-                latency_mode,
+                playback,
                 session_id,
                 epoch,
                 first_token,
@@ -128,7 +130,7 @@ impl PlaybackControl for MockOutput {
         }
         Ok(())
     }
-    async fn set_latency_mode(&mut self, _mode: LatencyMode) -> Result<()> {
+    async fn set_playback_policy(&mut self, _policy: PlaybackPolicy) -> Result<()> {
         Ok(())
     }
     async fn set_voice(&mut self, _voice: String) -> Result<()> {
@@ -153,26 +155,15 @@ impl PlaybackControl for MockOutput {
 
 enum OutputRequest {
     Speak(SpeechSegment),
-    SetMode(LatencyMode),
     SetVoice(String),
     Finish(tokio::sync::oneshot::Sender<Result<()>>),
     Flush(tokio::sync::oneshot::Sender<()>),
 }
 
+#[derive(Default)]
 struct SpeechAssembler {
     pending: Option<SpeechSegment>,
     emitted: u64,
-    mode: LatencyMode,
-}
-
-impl Default for SpeechAssembler {
-    fn default() -> Self {
-        Self {
-            pending: None,
-            emitted: 0,
-            mode: LatencyMode::Balanced,
-        }
-    }
 }
 
 impl SpeechAssembler {
@@ -197,21 +188,16 @@ impl SpeechAssembler {
             .zip(pending.source_end_ns)
             .map(|(start, end)| (end - start).max(0) / 1_000)
             .unwrap_or(0);
-        let target_us = match (self.mode, self.emitted) {
-            (LatencyMode::LowLatency, _) => 1_600_000,
-            (LatencyMode::Balanced, 0) => 1_600_000,
-            (LatencyMode::Balanced, _) => 2_400_000,
-            (LatencyMode::Complete, _) => 4_800_000,
+        let target_us = if self.emitted == 0 {
+            1_600_000
+        } else {
+            2_400_000
         };
         let text = pending.translated_text.trim();
         let word_count = text.split_whitespace().count();
         let sentence_end = ends_with(text, &['.', '!', '?', '。', '！', '？']);
         let clause_end = ends_with(text, &[',', ';', ':', '，', '；', '：']);
-        let (character_limit, word_limit) = match self.mode {
-            LatencyMode::LowLatency => (28, 12),
-            LatencyMode::Balanced => (36, 16),
-            LatencyMode::Complete => (80, 32),
-        };
+        let (character_limit, word_limit) = (36, 16);
         if sentence_end
             || (clause_end && duration_us >= 1_600_000)
             || duration_us >= target_us
@@ -260,14 +246,6 @@ fn ends_with(text: &str, punctuation: &[char]) -> bool {
     .is_some_and(|character| punctuation.contains(&character))
 }
 
-fn latency_mode_name(mode: LatencyMode) -> &'static str {
-    match mode {
-        LatencyMode::LowLatency => "low_latency",
-        LatencyMode::Balanced => "balanced",
-        LatencyMode::Complete => "complete",
-    }
-}
-
 #[derive(Clone)]
 pub struct SpeechSegment {
     pub event: TranslationEvent,
@@ -300,7 +278,9 @@ struct PlayerCommand<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     source_duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    latency_mode: Option<&'a str>,
+    fast_pace: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    catchup: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -317,7 +297,7 @@ struct MacOutputStart {
     cache_dir: String,
     voice: Option<String>,
     speech_rate: Option<u32>,
-    latency_mode: LatencyMode,
+    playback: PlaybackPolicy,
     session_id: Uuid,
     epoch: u64,
     first_token: u64,
@@ -331,7 +311,7 @@ impl MacOutput {
             cache_dir,
             voice,
             speech_rate,
-            latency_mode,
+            playback,
             session_id,
             epoch,
             first_token,
@@ -458,10 +438,7 @@ impl MacOutput {
         let mut worker_voice = voice.unwrap_or_else(|| "Tingting".into());
         let worker = tokio::spawn(async move {
             let mut next_token = first_token;
-            let mut assembler = SpeechAssembler {
-                mode: latency_mode,
-                ..SpeechAssembler::default()
-            };
+            let mut assembler = SpeechAssembler::default();
             while let Some(request) = receiver.recv().await {
                 let mut finish_ack = None;
                 let mut command_result = Ok(());
@@ -475,10 +452,6 @@ impl MacOutput {
                         assembler.push(speech)
                     }
                     OutputRequest::Speak(_) => None,
-                    OutputRequest::SetMode(mode) => {
-                        assembler.mode = mode;
-                        None
-                    }
                     OutputRequest::SetVoice(voice) => {
                         worker_voice = voice;
                         None
@@ -517,7 +490,8 @@ impl MacOutput {
                         voice: Some(&worker_voice),
                         rate: speech_rate,
                         source_duration_ms,
-                        latency_mode: Some(latency_mode_name(assembler.mode)),
+                        fast_pace: None,
+                        catchup: None,
                     };
                     match serde_json::to_string(&command) {
                         Ok(mut line) => {
@@ -572,9 +546,8 @@ impl MacOutput {
             signal_sender: sender,
             pid,
         };
-        // The player is a separate process and defaults to balanced. Send the
-        // session's initial policy explicitly; otherwise a policy selected
-        // before startup never affects playback until the user changes it.
+        // Apply the initial switches before speech starts so a selection made
+        // while the player was stopped also affects the first phrase.
         output
             .send_command(PlayerCommand {
                 cmd: "policy",
@@ -584,7 +557,8 @@ impl MacOutput {
                 voice: None,
                 rate: None,
                 source_duration_ms: None,
-                latency_mode: Some(latency_mode_name(latency_mode)),
+                fast_pace: Some(playback.fast_pace),
+                catchup: Some(playback.catchup),
             })
             .await?;
         output.prime(&cache_dir).await?;
@@ -621,7 +595,8 @@ impl MacOutput {
             voice: None,
             rate: None,
             source_duration_ms: None,
-            latency_mode: None,
+            fast_pace: None,
+            catchup: None,
         })
         .await?;
         tokio::time::sleep(std::time::Duration::from_millis(600)).await;
@@ -652,11 +627,7 @@ impl PlaybackControl for MacOutput {
         Ok(())
     }
 
-    async fn set_latency_mode(&mut self, mode: LatencyMode) -> Result<()> {
-        self.queue
-            .send(OutputRequest::SetMode(mode))
-            .await
-            .map_err(|_| CoreError::Output("TTS worker stopped".into()))?;
+    async fn set_playback_policy(&mut self, policy: PlaybackPolicy) -> Result<()> {
         self.send_command(PlayerCommand {
             cmd: "policy",
             token: None,
@@ -665,7 +636,8 @@ impl PlaybackControl for MacOutput {
             voice: None,
             rate: None,
             source_duration_ms: None,
-            latency_mode: Some(latency_mode_name(mode)),
+            fast_pace: Some(policy.fast_pace),
+            catchup: Some(policy.catchup),
         })
         .await
     }
@@ -698,7 +670,8 @@ impl PlaybackControl for MacOutput {
             voice: None,
             rate: None,
             source_duration_ms: None,
-            latency_mode: None,
+            fast_pace: None,
+            catchup: None,
         })
         .await
     }
@@ -712,7 +685,8 @@ impl PlaybackControl for MacOutput {
             voice: None,
             rate: None,
             source_duration_ms: None,
-            latency_mode: None,
+            fast_pace: None,
+            catchup: None,
         })
         .await
     }
@@ -734,7 +708,8 @@ impl PlaybackControl for MacOutput {
             voice: None,
             rate: None,
             source_duration_ms: None,
-            latency_mode: None,
+            fast_pace: None,
+            catchup: None,
         })
         .await
     }
@@ -749,7 +724,8 @@ impl PlaybackControl for MacOutput {
                 voice: None,
                 rate: None,
                 source_duration_ms: None,
-                latency_mode: None,
+                fast_pace: None,
+                catchup: None,
             })
             .await;
         self.worker.abort();
@@ -882,7 +858,7 @@ for line in sys.stdin:
             cache_dir: root.path().to_string_lossy().into_owned(),
             voice: None,
             speech_rate: None,
-            latency_mode: LatencyMode::Balanced,
+            playback: PlaybackPolicy::default(),
             session_id: Uuid::nil(),
             epoch: 1,
             first_token: 1,

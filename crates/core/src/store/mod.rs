@@ -2,7 +2,7 @@ use crate::error::{CoreError, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use simulmt_api::{OutputConfig, PipelineConfig, SubtitleCue};
+use simulmt_api::{OutputConfig, PipelineConfig, PlaybackPolicy, SubtitleCue};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
@@ -391,10 +391,48 @@ fn strip_legacy_deployment_fields(value: &mut serde_json::Value) {
     }
 }
 
+fn migrate_legacy_playback(value: &mut serde_json::Value) -> Result<()> {
+    let config = match value.get_mut("config") {
+        Some(config) => config,
+        None => value,
+    };
+    let Some(config) = config.as_object_mut() else {
+        return Ok(());
+    };
+    let Some(mode) = config.remove("latency_mode") else {
+        return Ok(());
+    };
+    if config.contains_key("playback") {
+        return Ok(());
+    }
+    let playback = match mode.as_str() {
+        Some("low_latency") => PlaybackPolicy {
+            fast_pace: true,
+            catchup: true,
+        },
+        Some("balanced") => PlaybackPolicy::default(),
+        Some("complete") => PlaybackPolicy {
+            fast_pace: false,
+            catchup: false,
+        },
+        _ => {
+            return Err(CoreError::Storage(format!(
+                "unknown legacy latency_mode: {mode}"
+            )));
+        }
+    };
+    config.insert(
+        "playback".into(),
+        serde_json::to_value(playback).expect("serialize playback policy"),
+    );
+    Ok(())
+}
+
 fn parse_stored_config(contents: &str) -> Result<PipelineConfig> {
     let mut value: serde_json::Value =
         serde_json::from_str(contents).map_err(|error| CoreError::Storage(error.to_string()))?;
     strip_legacy_deployment_fields(&mut value);
+    migrate_legacy_playback(&mut value)?;
     serde_json::from_value(value).map_err(|error| CoreError::Storage(error.to_string()))
 }
 
@@ -402,6 +440,7 @@ fn parse_stored_session(contents: &str) -> Result<StoredSession> {
     let mut value: serde_json::Value =
         serde_json::from_str(contents).map_err(|error| CoreError::Storage(error.to_string()))?;
     strip_legacy_deployment_fields(&mut value);
+    migrate_legacy_playback(&mut value)?;
     serde_json::from_value(value).map_err(|error| CoreError::Storage(error.to_string()))
 }
 
@@ -891,6 +930,37 @@ mod tests {
         writer.finalize().unwrap();
     }
 
+    #[test]
+    fn legacy_latency_modes_map_to_independent_playback_switches() {
+        let cases = [
+            ("low_latency", true, true),
+            ("balanced", true, false),
+            ("complete", false, false),
+        ];
+        for (mode, fast_pace, catchup) in cases {
+            let mut value = serde_json::to_value(PipelineConfig::default()).unwrap();
+            let config = value.as_object_mut().unwrap();
+            config.remove("playback");
+            config.insert("latency_mode".into(), mode.into());
+            let restored = parse_stored_config(&value.to_string()).unwrap();
+            assert_eq!(restored.playback.fast_pace, fast_pace, "{mode}");
+            assert_eq!(restored.playback.catchup, catchup, "{mode}");
+            let serialized = serde_json::to_value(restored).unwrap();
+            assert!(serialized.get("latency_mode").is_none());
+        }
+    }
+
+    #[test]
+    fn public_pipeline_config_migrates_the_legacy_latency_mode() {
+        let mut value = serde_json::to_value(PipelineConfig::default()).unwrap();
+        value["latency_mode"] = "complete".into();
+        let mut config = serde_json::from_value::<PipelineConfig>(value).unwrap();
+        config.migrate_legacy();
+        assert!(!config.playback.fast_pace);
+        assert!(!config.playback.catchup);
+        assert_eq!(config.latency_mode, None);
+    }
+
     #[tokio::test]
     async fn legacy_migration_is_loss_tolerant_deterministic_and_reentrant() {
         let root = tempfile::tempdir().unwrap();
@@ -922,6 +992,11 @@ mod tests {
             .join("subtitles")
             .join(format!("{session_id}.jsonl"));
         let mut legacy_manifest = serde_json::to_value(&stored).unwrap();
+        legacy_manifest["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("playback");
+        legacy_manifest["config"]["latency_mode"] = "low_latency".into();
         for (component, fields) in [
             ("translator", ["executable", "model"]),
             ("output", ["player_path", "cache_dir"]),
@@ -950,6 +1025,13 @@ mod tests {
         store.migrate_legacy(runtime.to_path_buf()).await.unwrap();
         let restored = store.load_sessions().await.unwrap();
         assert_eq!(restored.len(), 1);
+        assert_eq!(
+            restored[0].config.playback,
+            PlaybackPolicy {
+                fast_pace: true,
+                catchup: true,
+            }
+        );
         assert!(
             !serde_json::to_string(&restored[0].config)
                 .unwrap()
