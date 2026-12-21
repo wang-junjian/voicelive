@@ -83,6 +83,8 @@ npm run dev -- --host 127.0.0.1 --port 7100
 ## 验证
 
 ```bash
+node scripts/agent-trust.mjs run --auto  # 按当前补丁选择证明并保存 manifest；CI 运行 full profile
+
 cargo test --workspace --locked
 python3 tests/pipeline/acceptance_voicelive.py  # 自行启动隔离 Core，使用 mock 链路
 python3 tests/pipeline/security_boundary.py   # 认证、来源、路径和非 loopback 负向验收

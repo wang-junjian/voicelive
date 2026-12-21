@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "workflows": [
+    {
+      "id": "mock-pipeline",
+      "level": "codified",
+      "scope": "Rust、HTTP 与 WebSocket mock 链路，不覆盖真实模型或原生音频",
+      "proof": ["scripts/agent-trust.mjs", ".github/workflows/ci.yml"],
+      "routine": false
+    },
+    {
+      "id": "browser-acceptance",
+      "level": "codified",
+      "scope": "隔离 Core 上的真实 Web 控制台用户路径与桌面/移动布局",
+      "proof": [".claude/skills/verify-voicelive/SKILL.md", "tests/pipeline/browser_acceptance.js"],
+      "routine": false
+    },
+    {
+      "id": "capture-run-formal",
+      "level": "codified",
+      "scope": "真实 run.rs 的深度 6 顺序动作组合；不覆盖并发、网络、数据库或真实进程",
+      "proof": [".claude/skills/verify-capture-run/SKILL.md", ".claude/skills/verify-capture-run/verifier/src/main.rs"],
+      "routine": false
+    }
+  ]
+}

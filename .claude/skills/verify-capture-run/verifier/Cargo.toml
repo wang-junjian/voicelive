@@ -1,0 +1,18 @@
+[package]
+name = "capture-run-formal-check"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+publish = false
+
+# Keep this verifier independent from the product workspace while compiling the
+# real run.rs through include! in src/main.rs.
+[workspace]
+
+[dependencies]
+async-trait = "0.1"
+simulmt-api = { path = "../../../../crates/api" }
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+uuid = { version = "1", features = ["v4"] }

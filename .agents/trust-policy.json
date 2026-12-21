@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "gates": {
+    "trust-test": {
+      "description": "验证信任策略、路径分派、证据完整性与失效行为",
+      "command": ["node", "--test", "tests/trust/agent_trust.test.mjs"],
+      "timeout_ms": 120000
+    },
+    "diff-check": {
+      "description": "检查 base/head 补丁、本地补丁与未跟踪文本的空白和冲突标记",
+      "command": ["node", "scripts/agent-trust.mjs", "check-patch"],
+      "timeout_ms": 120000
+    },
+    "format": {
+      "description": "检查 Rust 格式",
+      "command": ["cargo", "fmt", "--all", "--", "--check"],
+      "timeout_ms": 120000
+    },
+    "openapi": {
+      "description": "重新生成 OpenAPI 并要求与已提交契约一致",
+      "command": ["cargo", "run", "-p", "simulmt-app", "--locked", "--", "--print-openapi"],
+      "stdout_matches": "api/openapi.yaml",
+      "timeout_ms": 600000
+    },
+    "clippy": {
+      "description": "运行 Rust 静态检查并拒绝警告",
+      "command": ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
+      "timeout_ms": 600000
+    },
+    "rust-tests": {
+      "description": "运行全部 Rust 测试",
+      "command": ["cargo", "test", "--workspace", "--locked"],
+      "timeout_ms": 900000
+    },
+    "build": {
+      "description": "构建 Core 与原生宿主",
+      "command": ["./build.sh"],
+      "timeout_ms": 900000
+    },
+    "http-acceptance": {
+      "description": "在隔离 Core 和临时 runtime 上运行 HTTP mock 验收",
+      "command": ["python3", "tests/pipeline/acceptance_voicelive.py"],
+      "timeout_ms": 600000
+    },
+    "ws-contract": {
+      "description": "验证 WebSocket baseline、序号、重连和错误契约",
+      "command": ["node", "tests/pipeline/ws_resync.mjs"],
+      "timeout_ms": 600000
+    },
+    "browser-acceptance": {
+      "description": "驱动真实 Web 控制台并保存桌面与移动端证据",
+      "command": ["npm", "run", "test:browser"],
+      "artifacts": [
+        "runtime/voicelive-desktop-acceptance.png",
+        "runtime/voicelive-mobile-acceptance.png"
+      ],
+      "timeout_ms": 900000
+    },
+    "security-boundary": {
+      "description": "运行本机认证、来源、路径和资源上限负向验收",
+      "command": ["python3", "tests/pipeline/security_boundary.py"],
+      "timeout_ms": 600000
+    },
+    "capture-run": {
+      "description": "对真实 CaptureRun 代码执行有界穷举验证",
+      "command": ["cargo", "run", "--release", "--locked", "--manifest-path", ".claude/skills/verify-capture-run/verifier/Cargo.toml"],
+      "timeout_ms": 900000
+    }
+  },
+  "profiles": {
+    "trust": ["trust-test", "diff-check"],
+    "rust": ["trust-test", "diff-check", "format", "openapi", "clippy", "rust-tests"],
+    "mock": ["trust-test", "diff-check", "format", "openapi", "clippy", "rust-tests", "build", "http-acceptance", "ws-contract"],
+    "ui": ["trust-test", "diff-check", "format", "openapi", "clippy", "rust-tests", "build", "http-acceptance", "ws-contract", "browser-acceptance"],
+    "security": ["trust-test", "diff-check", "format", "openapi", "clippy", "rust-tests", "build", "http-acceptance", "ws-contract", "browser-acceptance", "security-boundary"],
+    "capture-run": ["trust-test", "diff-check", "format", "openapi", "clippy", "rust-tests", "build", "http-acceptance", "ws-contract", "browser-acceptance", "capture-run"],
+    "full": ["trust-test", "diff-check", "format", "openapi", "clippy", "rust-tests", "build", "http-acceptance", "ws-contract", "browser-acceptance", "security-boundary", "capture-run"]
+  },
+  "manual_requirements": {
+    "independent-review": "由未编写本次改动的 fresh reviewer 检查真实 diff、证据和未覆盖项",
+    "capture-run-negative-control": "按 verify-capture-run 技能执行负向变体，确认检查器会失败并恢复工作区",
+    "real-model-proof": "mock 证据不覆盖真实 Hy-SimulMT；相关行为声明需要独立真实模型证据",
+    "native-audio-proof": "mock 证据不覆盖系统音频 Tap、麦克风权限、原生 TTS 听感或 WKWebView；相关声明需要原生运行证据",
+    "unclassified-proof": "改动路径没有可信的自动分派规则；维护者必须确认证明范围并补充规则"
+  },
+  "rules": [
+    {
+      "paths": [".agents/", ".claude/skills/agent-trust/", "scripts/agent-trust.mjs", "tests/trust/"],
+      "profiles": ["trust"],
+      "manual": ["independent-review"]
+    },
+    {
+      "paths": [".github/", "rust-toolchain.toml"],
+      "profiles": ["full"],
+      "manual": ["independent-review"]
+    },
+    {
+      "paths": [".claude/skills/verify-capture-run/", "crates/core/src/run.rs", "crates/core/src/session/capture_runtime.rs"],
+      "profiles": ["capture-run"],
+      "manual": ["independent-review", "capture-run-negative-control"]
+    },
+    {
+      "paths": ["apps/core/src/auth.rs", "apps/core/src/bootstrap.rs", "apps/core/src/main.rs", "apps/core/src/media.rs", "tests/pipeline/security_boundary.py"],
+      "profiles": ["security"],
+      "manual": ["independent-review"]
+    },
+    {
+      "paths": ["adapters/audio/", "adapters/sinks/", "apps/desktop/", "crates/core/src/output.rs", "crates/core/src/source.rs"],
+      "profiles": ["ui"],
+      "manual": ["independent-review", "native-audio-proof"]
+    },
+    {
+      "paths": ["crates/core/src/translator.rs", "tests/pipeline/hy_"],
+      "profiles": ["ui"],
+      "manual": ["independent-review", "real-model-proof"]
+    },
+    {
+      "paths": ["crates/core/src/session.rs", "crates/core/src/export.rs", "crates/core/src/store", "crates/core/src/migration"],
+      "profiles": ["ui"],
+      "manual": ["independent-review"]
+    },
+    {
+      "paths": ["apps/core/", "crates/api/", "web/", ".claude/skills/verify-voicelive/", "api/openapi.yaml", "tests/pipeline/browser_acceptance.js"],
+      "profiles": ["ui"]
+    },
+    {
+      "paths": ["tests/pipeline/acceptance_voicelive.py", "tests/pipeline/http_mock.py", "tests/pipeline/ws_", "tests/pipeline/harness.py"],
+      "profiles": ["mock"]
+    },
+    {
+      "paths": ["tests/pipeline/"],
+      "profiles": ["full"],
+      "manual": ["unclassified-proof"]
+    },
+    {
+      "paths": ["crates/", "apps/", "adapters/", "Cargo.toml", "Cargo.lock", "build.sh", "package.json", "package-lock.json", "scripts/"],
+      "profiles": ["mock"]
+    },
+    {
+      "paths": ["README.md", "CLAUDE.md", "AGENTS.md", "GLOSSARY.md", "LICENSE", "configs/", "docs/", ".scratch/"],
+      "profiles": ["trust"]
+    }
+  ],
+  "fallback": {
+    "profiles": ["full"],
+    "manual": ["independent-review", "unclassified-proof"]
+  }
+}

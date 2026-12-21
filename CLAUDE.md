@@ -125,6 +125,10 @@ SourceConfig → RunningSource → AudioFrame（100 ms）
 
 真实模型默认需要 `vendor/llama.cpp-hyv3/build/bin/llama-mtmd-cli` 和支持 Hy-SimulMT 的 llama.cpp 构建，以及约 18.4 GiB 的 `vendor/models/Hy-SimulMT-30B-A3B-Interleave-Q4_K_M.gguf`。`vendor/`、`runtime/` 和 `target/` 均为本地生成或下载内容。
 
+## 智能体信任闭环
+
+规划、交付或宣布完成改动时，使用 `.claude/skills/agent-trust/SKILL.md`。`node scripts/agent-trust.mjs run --auto` 根据当前补丁选择证明并保存会随代码变化失效的 manifest；信任等级、独立复核和例行授权边界见 `docs/agents/trust.md`。CI 使用同一策略运行 `full` profile。
+
 ## Agent skills
 
 ### Issue tracker
