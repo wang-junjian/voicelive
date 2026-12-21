@@ -27,6 +27,9 @@ import {
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
+// Temporary repositories must not resolve the outer checkout's CI base commit.
+delete process.env.VOICELIVE_TRUST_BASE;
+
 function temporaryRepo(t) {
   const root = mkdtempSync(path.join(tmpdir(), "voicelive-trust-test-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
