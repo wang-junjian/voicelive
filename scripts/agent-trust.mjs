@@ -198,10 +198,13 @@ export function changedPaths(root) {
   const tracked = git(root, ["diff", "--name-only", "--no-renames", "-z", "HEAD"])
     .split("\0")
     .filter(Boolean);
+  const staged = git(root, ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD"])
+    .split("\0")
+    .filter(Boolean);
   const untracked = git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
     .split("\0")
     .filter(Boolean);
-  return [...new Set([...tracked, ...untracked])].sort();
+  return [...new Set([...tracked, ...staged, ...untracked])].sort();
 }
 
 function diffCheck(root, args) {
@@ -221,6 +224,7 @@ export function checkPatch(root, base = process.env.VOICELIVE_TRUST_BASE) {
     errors.push(...diffCheck(root, ["diff", "--check", mergeBase, "HEAD"]));
   }
   errors.push(...diffCheck(root, ["diff", "--check", "HEAD"]));
+  errors.push(...diffCheck(root, ["diff", "--cached", "--check", "HEAD"]));
   const untracked = git(root, ["ls-files", "--others", "--exclude-standard", "-z"])
     .split("\0")
     .filter(Boolean)
@@ -262,16 +266,43 @@ export function worktreeFingerprint(root) {
       type,
     };
   });
+  if (git(root, ["ls-files", "-u", "-z"]).length > 0) {
+    throw new Error("cannot fingerprint an unresolved merge index");
+  }
+  const worktreeOnlyPaths = new Set(
+    git(root, ["diff", "--name-only", "--no-renames", "-z"]).split("\0").filter(Boolean),
+  );
+  const indexOnlyPaths = git(root, ["diff", "--cached", "--name-only", "--no-renames", "-z", "HEAD"])
+    .split("\0")
+    .filter((relative) => worktreeOnlyPaths.has(relative))
+    .sort();
+  const pathspec = indexOnlyPaths.length ? ["--", ...indexOnlyPaths] : [];
+  const indexWorktreePatch = indexOnlyPaths.length
+    ? git(root, ["diff", "--binary", "--no-renames", "--no-ext-diff", ...pathspec], { text: false })
+    : Buffer.alloc(0);
+  const cachedPatch = indexOnlyPaths.length
+    ? git(root, ["diff", "--cached", "--binary", "--no-renames", "--no-ext-diff", "HEAD", ...pathspec], {
+        text: false,
+      })
+    : Buffer.alloc(0);
+  const indexDivergent = indexOnlyPaths.length > 0;
   const hash = createHash("sha256");
   hash.update(head);
   for (const entry of entries) {
     hash.update("\0entry\0");
     hash.update(JSON.stringify(entry));
   }
+  if (indexDivergent) {
+    hash.update("\0index-worktree\0");
+    hash.update(indexWorktreePatch);
+    hash.update("\0head-index\0");
+    hash.update(cachedPatch);
+  }
   return {
     head,
     digest: hash.digest("hex"),
-    dirty: entries.length > 0,
+    dirty: entries.length > 0 || indexDivergent,
+    index_divergent: indexDivergent,
     entries,
   };
 }
@@ -452,8 +483,18 @@ export async function runGates({ root, policy, plan, evidenceDir }) {
     independent_review: plan.independent_review
       ? { required: true, verdict: "pending" }
       : { required: false },
-    before: { head: before.head, digest: before.digest, dirty: before.dirty },
-    after: { head: after.head, digest: after.digest, dirty: after.dirty },
+    before: {
+      head: before.head,
+      digest: before.digest,
+      dirty: before.dirty,
+      index_divergent: before.index_divergent,
+    },
+    after: {
+      head: after.head,
+      digest: after.digest,
+      dirty: after.dirty,
+      index_divergent: after.index_divergent,
+    },
     worktree_changed: worktreeChanged,
     checks,
   };

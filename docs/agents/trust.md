@@ -31,7 +31,7 @@ node scripts/agent-trust.mjs run --profile full
 node scripts/agent-trust.mjs verify runtime/verification/<run>/manifest.json
 ```
 
-运行器把 stdout、stderr、声明的截图和 `manifest.json` 保存到 `runtime/verification/<run>/`。manifest 记录命令、退出码、时长、文件哈希、HEAD 和工作区补丁指纹。运行期间补丁发生变化会使整次结果失效；之后继续改动也会使 `verify` 报告 `stale`。
+运行器把 stdout、stderr、声明的截图和 `manifest.json` 保存到 `runtime/verification/<run>/`。manifest 记录命令、退出码、时长、文件哈希、HEAD 和工作区补丁指纹；当 index 按路径同时偏离 HEAD 与 worktree 时，指纹额外绑定该路径两端的实际补丁，避免未验证内容经暂存区进入提交。运行期间补丁发生变化会使整次结果失效；之后继续改动也会使 `verify` 报告 `stale`。
 
 哈希用于发现陈旧或混杂的证据，不是抵御恶意篡改的签名。CI 在干净 checkout 中独立重跑同一策略，并从 PR base 或 push 前提交检查补丁。`full` 的必需 gate 集合固定在运行器中，策略降级会拒绝启动。仓库内校验用于防止误降级，不能抵御同时修改运行器和 CI 的作者；保护分支必须对这些文件要求 maintainer review，才构成仓库外的授权边界。
 

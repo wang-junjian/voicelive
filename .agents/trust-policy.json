@@ -28,8 +28,8 @@
       "timeout_ms": 600000
     },
     "rust-tests": {
-      "description": "运行全部 Rust 测试",
-      "command": ["cargo", "test", "--workspace", "--locked"],
+      "description": "以最多 4 个测试用例线程运行全部 Rust 测试，保留测试内部并发",
+      "command": ["cargo", "test", "--workspace", "--locked", "--", "--test-threads=4"],
       "timeout_ms": 900000
     },
     "build": {

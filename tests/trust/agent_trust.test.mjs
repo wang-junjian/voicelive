@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildPlan,
+  changedPaths,
   checkPatch,
   loadPolicy,
   runGates,
@@ -268,6 +269,74 @@ test("staging identical content preserves current evidence", async (t) => {
   const result = verifyManifest(root, manifestPath);
   assert.equal(result.status, "passed");
   assert.equal(result.current, true);
+});
+
+test("partial staging preserves evidence for identical worktree content", async (t) => {
+  const root = temporaryRepo(t);
+  appendFileSync(path.join(root, "tracked.txt"), "stage only this file\n");
+  writeFileSync(path.join(root, "new.txt"), "leave this file unstaged\n");
+  const policy = policyFor({ pass: gate([process.execPath, "-e", "process.exit(0)"]) });
+  const { manifestPath } = await runGates({
+    root,
+    policy,
+    plan: planFor(policy),
+    evidenceDir: "runtime/verification/partial-staging",
+  });
+  execFileSync("git", ["add", "tracked.txt"], { cwd: root });
+  const result = verifyManifest(root, manifestPath);
+  assert.equal(result.status, "passed");
+  assert.equal(result.current, true);
+});
+
+test("index-only tracked changes cannot reuse clean evidence", async (t) => {
+  const root = temporaryRepo(t);
+  const policy = policyFor({ pass: gate([process.execPath, "-e", "process.exit(0)"]) });
+  const clean = await runGates({
+    root,
+    policy,
+    plan: planFor(policy),
+    evidenceDir: "runtime/verification/index-only-clean",
+  });
+  appendFileSync(path.join(root, "tracked.txt"), "staged only\n");
+  execFileSync("git", ["add", "tracked.txt"], { cwd: root });
+  execFileSync("git", ["restore", "--source=HEAD", "--worktree", "--", "tracked.txt"], { cwd: root });
+  assert.deepEqual(changedPaths(root), ["tracked.txt"]);
+  assert.equal(worktreeFingerprint(root).index_divergent, true);
+  assert.equal(verifyManifest(root, clean.manifestPath).status, "stale");
+
+  const divergent = await runGates({
+    root,
+    policy,
+    plan: planFor(policy),
+    evidenceDir: "runtime/verification/index-only-divergent",
+  });
+  const replacement = execFileSync("git", ["hash-object", "-w", "--stdin"], {
+    cwd: root,
+    input: "different staged content\n",
+    encoding: "utf8",
+  }).trim();
+  execFileSync("git", ["update-index", "--cacheinfo", `100644,${replacement},tracked.txt`], { cwd: root });
+  assert.equal(verifyManifest(root, divergent.manifestPath).status, "stale");
+});
+
+test("an added-then-deleted worktree file cannot reuse clean evidence", async (t) => {
+  const root = temporaryRepo(t);
+  const policy = policyFor({ pass: gate([process.execPath, "-e", "process.exit(0)"]) });
+  const clean = await runGates({
+    root,
+    policy,
+    plan: planFor(policy),
+    evidenceDir: "runtime/verification/index-added-clean",
+  });
+  writeFileSync(path.join(root, "new.txt"), "staged addition \n");
+  execFileSync("git", ["add", "new.txt"], { cwd: root });
+  rmSync(path.join(root, "new.txt"));
+  assert.deepEqual(changedPaths(root), ["new.txt"]);
+  const fingerprint = worktreeFingerprint(root);
+  assert.equal(fingerprint.index_divergent, true);
+  assert.equal(fingerprint.entries[0].present, false);
+  assert.ok(checkPatch(root).some((error) => error.includes("trailing whitespace")));
+  assert.equal(verifyManifest(root, clean.manifestPath).status, "stale");
 });
 
 test("patch checks cover untracked files and committed base-to-head changes", (t) => {
