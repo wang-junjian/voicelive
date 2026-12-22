@@ -84,6 +84,17 @@ test("dispatch keeps documentation cheap and fails closed on unknown paths", () 
   assert.ok(unknown.manual_requirements.some((item) => item.id === "unclassified-proof"));
 });
 
+test("Python bytecode caches are excluded without global ignore rules", () => {
+  execFileSync("git", [
+    "-c",
+    "core.excludesFile=/dev/null",
+    "check-ignore",
+    "-q",
+    "--",
+    "tests/pipeline/__pycache__/harness.cpython-315.pyc",
+  ], { cwd: ROOT });
+});
+
 test("the full profile cannot be silently downgraded", () => {
   const policy = loadPolicy(ROOT);
   assert.equal(buildPlan(policy, [".agents/trust-policy.json"]).independent_review, true);
