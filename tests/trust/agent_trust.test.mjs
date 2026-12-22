@@ -206,6 +206,9 @@ test("changing the worktree during a run invalidates the result", async (t) => {
   });
   assert.equal(manifest.status, "failed");
   assert.equal(manifest.worktree_changed, true);
+  assert.deepEqual(manifest.worktree_changes.before, []);
+  assert.deepEqual(manifest.worktree_changes.after.map((entry) => entry.path), ["tracked.txt"]);
+  assert.equal(manifest.worktree_changes.after[0].sha256.length, 64);
   assert.equal(verifyManifest(root, manifestPath).status, "invalid");
 });
 

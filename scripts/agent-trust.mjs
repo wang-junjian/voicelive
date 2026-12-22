@@ -496,9 +496,16 @@ export async function runGates({ root, policy, plan, evidenceDir }) {
       index_divergent: after.index_divergent,
     },
     worktree_changed: worktreeChanged,
+    worktree_changes: worktreeChanged
+      ? { before: before.entries, after: after.entries }
+      : null,
     checks,
   };
   writeJsonAtomic(path.join(runDir, "manifest.json"), manifest);
+  if (worktreeChanged) {
+    process.stdout.write(`[trust] paths before: ${before.entries.map((entry) => entry.path).join(", ") || "none"}\n`);
+    process.stdout.write(`[trust] paths after: ${after.entries.map((entry) => entry.path).join(", ") || "none"}\n`);
+  }
   process.stdout.write(`\n[trust] ${status}\n[trust] manifest: ${path.join(runDir, "manifest.json")}\n`);
   for (const requirement of plan.manual_requirements) {
     process.stdout.write(`[trust] manual: ${requirement.id}: ${requirement.reason}\n`);
